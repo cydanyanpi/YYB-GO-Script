@@ -5,7 +5,7 @@
 """
 爱隐形（微信小程序 wx0a7972d739462c46）· 每日签到 + 金币统计
 
-版本：v3.0.0
+版本：v3.2.0（支持 YYB-Go 取码）
   基准：原版 aiyx.py（3iXi，137 行）—— 明文请求，不依赖 md5 签名
   输出：按 HXEK.py 模板（边框 / 账号卡片 / 方括号标签 / 本次金币统计 / 执行汇总）
   新增：账号缓存、登录态、会员等级、连续签到奖励进度、青龙 notify + PushPlus
@@ -15,6 +15,9 @@
                  抓包方式：小程序"爱隐形"登录后，抓任意请求体里的 userid
   AIYX_USER      可选，同 aiyx（二选一，aiyx 优先）
   AIYX_SLEEP     可选，账号间隔秒数，默认 2
+  YYB_SERVER     可选，YYB-Go 取码，格式 地址@标识[#备注]，多行
+                 例：192.168.5.168:5703@1
+                 填了这个就不用再抓 userid，脚本自动 取码 → 换 user_id
   AIYX_SIGN      可选，设为 1 才强制带 md5 签名头（默认不带）
   AIYX_NOTIFY    可选，设为 0 关闭通知
   PUSHPLUS_TOKEN 可选，配置后额外走 PushPlus
@@ -28,6 +31,8 @@
   列表   POST /user/sigouser/getsignlist    {sourcechannel, user_id}
          -> data.todaySignInfo{isSign, continuouslyDays, allCount, msg}
             data.signRules[] 累计签到奖励（totalSignDays → gold/coupon）
+  换号   POST /sso/login/minalogin          {sourceChannel, code}
+         -> {user_id, open_id, union_id}   ← YYB 取码后走这一步
   签到   POST /user/sigouser/sign-in        {user_id, source_channel}
   资产   POST /user/user-info/getassetheaderinfo {user_id}
          -> data.gold 等（金币/等级以这里为准）
@@ -52,11 +57,13 @@ if sys.platform == "win32":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
 
 # ====================== 常量 ======================
-VERSION = "v3.0.0"
+VERSION = "v3.2.0"
 APP_NAME = "爱隐形"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_URL = os.getenv("AIYX_API_BASE", "https://japi.yinxingyanjing.com").rstrip("/")
 APP_VERSION = os.getenv("AIYX_VERSION", "2.0.1")
+MINI_APP_ID = "wx0a7972d739462c46"
+DEFAULT_SERVER = os.getenv("YYB_DEFAULT_SERVER", "192.168.5.168:5703")
 TOKEN = "4224D9FF108FE2BAB4B6F30964839B94"   # 仅 AIYX_SIGN=1 或自动补签时使用
 SIGN_ENABLED = str(os.getenv("AIYX_SIGN", "0")) == "1"
 SIGN_REQUIRED = False   # 运行期学习：一旦被拒过，本轮后续请求都带签名
@@ -72,9 +79,10 @@ BOX_WIDTH = 48
 BOX_INNER = 46
 
 UA = (
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003229) "
-    "NetType/WIFI MiniProgramEnv/iPhone"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/150.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) "
+    "NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13) "
+    "UnifiedPCWindowsWechat(0xf2542134) XWEB/26535"
 )
 
 # 成功码：原版用 error_code=10001，部分接口还会给 code=0/200
@@ -163,18 +171,57 @@ def pick(data: Dict[str, Any], keys: List[str]):
 
 
 # ====================== 账号 ======================
-def split_accounts() -> List[Dict[str, Any]]:
-    raw = (os.getenv("aiyx") or os.getenv("AIYX_USER") or "").strip()
-    if not raw:
+def clean_server(value: str) -> str:
+    return value.strip().replace("http://", "").replace("https://", "").rstrip("/")
+
+
+def parse_line(line: str) -> List[Dict[str, Any]]:
+    """一行一条：
+       服务地址@标识[#备注]  → YYB 取码模式
+       userid[#备注]         → 直连模式
+       多个 userid 用 # 分隔（老写法）时，短片段当备注处理
+    """
+    line = line.strip()
+    if not line:
         return []
-    items = [x.strip() for x in raw.replace("#", "\n").splitlines() if x.strip()]
+    if "@" in line:
+        server, rest = line.split("@", 1)
+        note = ""
+        if "#" in rest:
+            rest, note = rest.split("#", 1)
+        return [{
+            "server": clean_server(server) or DEFAULT_SERVER,
+            "ref": rest.strip(),
+            "user_id": "",
+            "note": note.strip(),
+        }]
+
+    entries: List[Dict[str, Any]] = []
+    for seg in line.split("#"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if len(seg) >= 16 or not entries:
+            entries.append({"server": "", "ref": "", "user_id": seg, "note": ""})
+        else:
+            entries[-1]["note"] = seg
+    return entries
+
+
+def split_accounts() -> List[Dict[str, Any]]:
     accounts: List[Dict[str, Any]] = []
-    for uid in items:
-        accounts.append({
-            "user_id": uid,
-            "remark": mask_user_id(uid),
-            "index": len(accounts) + 1,
-        })
+    raw = (os.getenv("aiyx") or os.getenv("AIYX_USER") or "").strip()
+    for line in raw.splitlines():
+        accounts.extend(parse_line(line))
+    for line in (os.getenv("YYB_SERVER") or "").splitlines():
+        if line.strip():
+            accounts.extend(parse_line(line))
+    for i, acc in enumerate(accounts, 1):
+        acc["index"] = i
+        if acc["ref"]:
+            acc["remark"] = acc["note"] or f"{acc['ref']}@{acc['server']}"
+        else:
+            acc["remark"] = acc["note"] or mask_user_id(acc["user_id"])
     return accounts
 
 
@@ -189,10 +236,11 @@ def load_cache() -> Dict[str, Any]:
         with open(CACHE_FILE, "r", encoding="utf-8") as fp:
             data = json.load(fp)
         if isinstance(data, dict) and data.get("_version") == CACHE_VERSION and isinstance(data.get("accounts"), dict):
+            data.setdefault("refs", {})
             return data
     except (OSError, ValueError):
         pass
-    return {"_version": CACHE_VERSION, "accounts": {}}
+    return {"_version": CACHE_VERSION, "accounts": {}, "refs": {}}
 
 
 def save_cache(cache: Dict[str, Any]) -> None:
@@ -286,8 +334,11 @@ def is_ok(res: Dict[str, Any]) -> bool:
     """原版用 error_code=10001；兼容 code / success 两种写法"""
     if not isinstance(res, dict):
         return False
-    if res.get("error_code") is not None:
-        return res["error_code"] in OK_CODES
+    if "error_code" in res:
+        code = res.get("error_code")
+        if code in (None, ""):
+            return True
+        return code in OK_CODES
     if res.get("success") is True:
         return True
     if res.get("failed") is True:
@@ -363,6 +414,128 @@ def rule_progress(data: Dict[str, Any]) -> str:
 
 LEVEL_KEYS = ["memberLevelName", "levelName", "gradeName", "vipLevelName",
               "member_level_name", "level_name", "grade_name", "memberLevel", "level", "grade"]
+LEVEL_MAP = {
+    "CommonLevel": "普通会员",
+    "SilverLevel": "白银会员",
+    "GoldLevel": "黄金会员",
+    "PlatinumLevel": "铂金会员",
+    "DiamondLevel": "钻石会员",
+}
+LEVEL_NAME = {0: "普通会员", 1: "白银会员", 2: "黄金会员", 3: "铂金会员", 4: "钻石会员"}
+
+
+def describe_level(login_data: Dict[str, Any], asset_data: Dict[str, Any]) -> str:
+    """等级：login 给 CommonLevel 这种枚举，资产接口给 level 数字 + exp/needExp"""
+    raw = str(pick(login_data, ["level", "levelName", "grade"]) or "")
+    name = LEVEL_MAP.get(raw, raw)
+    level_no = to_int(asset_data.get("level"))
+    if not name and level_no is not None:
+        name = LEVEL_NAME.get(level_no, f"Lv.{level_no}")
+    parts = [name] if name else []
+    if level_no is not None:
+        parts.append(f"Lv.{level_no}")
+    exp = to_int(asset_data.get("exp"))
+    if exp is None:
+        exp = to_int(login_data.get("exp"))
+    need = to_int(asset_data.get("needExp"))
+    threshold = to_int(login_data.get("levelthreshold"))
+    if need is None and threshold is not None and exp is not None:
+        need = max(0, threshold - exp)
+    if exp is not None and need is not None and need > 0:
+        total = exp + need
+        parts.append(f"exp {exp}/{total}（距下一级差 {need}）")
+    return " ".join(parts)
+
+
+# ====================== YYB 取码 / 换 user_id ======================
+def yyb_get_code(server: str, ref: str) -> Optional[str]:
+    """YYB 服务取码：POST http://{server}/wxapp/getCode {ref, app_id}"""
+    url = f"http://{clean_server(server)}/wxapp/getCode"
+    log(f"   🎫 [取码] {url} · ref={ref}")
+    try:
+        resp = requests.post(url, json={"ref": ref, "app_id": MINI_APP_ID}, timeout=20,
+                             proxies={"http": None, "https": None})
+        data = resp.json()
+    except Exception as exc:
+        log(f"   ❌ [取码] 请求异常：{brief(exc, 70)}")
+        return None
+    payload = data.get("data") if isinstance(data, dict) else {}
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            payload = {}
+    result = (payload or {}).get("result")
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except Exception:
+            result = {}
+    code = (result or {}).get("code") if isinstance(result, dict) else None
+    if not code:
+        message = (data.get("message") or data.get("msg")) if isinstance(data, dict) else ""
+        log(f"   ❌ [取码] 失败：{brief(message or json.dumps(data, ensure_ascii=False), 80)}")
+        log(f"   💡 [提示] 检查 YYB 服务 http://{clean_server(server)} 是否在线、ref「{ref}」是否已登录")
+        return None
+    log("   ✅ [取码] code 获取成功")
+    return str(code)
+
+
+def minalogin(code: str) -> Dict[str, Any]:
+    """小程序登录：code → user_id / open_id"""
+    return request_api("/sso/login/minalogin", {"sourceChannel": "Mina", "code": code})
+
+
+def user_id_of(res: Dict[str, Any]) -> str:
+    for key in ("user_id", "userid", "UserId"):
+        value = res.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    data = res.get("data") if isinstance(res.get("data"), dict) else {}
+    for key in ("user_id", "userid"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def resolve_identity(acc: Dict[str, Any], cache: Dict[str, Any]):
+    """返回 (user_id, 登录态文本, login_res 或 None)"""
+    # 直连模式：变量里直接填了 userid
+    if not acc.get("ref"):
+        return acc["user_id"], "待登录", None
+
+    key = f"{acc['server']}|{acc['ref']}"
+    hit = (cache.get("refs") or {}).get(key) or {}
+    cached_uid = hit.get("user_id") or ""
+
+    # 先用缓存里的 user_id 试登录，能过就不取码
+    if cached_uid:
+        log(f"   📦 [缓存] 复用 user_id {mask_user_id(cached_uid)}"
+            + (f"（更新于 {hit.get('updated', '-')}）" if hit.get("updated") else ""))
+        res = do_login(cached_uid)
+        if is_ok(res):
+            log("   ✅ [缓存] 登录态有效，跳过取码")
+            return cached_uid, "缓存复用", res
+        log(f"   ♻️ [缓存] user_id 失效（{brief(msg_of(res), 40)}），重新取码")
+        cache.get("refs", {}).pop(key, None)
+
+    code = yyb_get_code(acc["server"], acc["ref"])
+    if not code:
+        return "", "取码失败", None
+    res = minalogin(code)
+    new_uid = user_id_of(res)
+    if not new_uid:
+        log(f"   ❌ [登录] minalogin 未返回 user_id：{brief(json.dumps(res, ensure_ascii=False), 80)}")
+        return "", "登录失败", None
+    log(f"   🔑 [登录] code 换号成功　🪪 {mask_user_id(new_uid)}")
+    cache.setdefault("refs", {})[key] = {
+        "user_id": new_uid,
+        "open_id": str(res.get("open_id") or ""),
+        "union_id": str(res.get("union_id") or ""),
+        "updated": now_text(),
+    }
+    return new_uid, "取码登录", None
 
 
 # ====================== 单账号 ======================
@@ -381,14 +554,9 @@ def do_login(user_id: str) -> Dict[str, Any]:
     )
 
 
-def asset_view(res: Dict[str, Any]) -> Dict[str, Any]:
-    """把资产接口返回压成 {gold, level, name}"""
-    data = res.get("data") if isinstance(res.get("data"), dict) else {}
-    return {
-        "gold": to_int(data.get("gold")),
-        "level": str(pick(data, LEVEL_KEYS) or ""),
-        "name": str(data.get("username") or data.get("nickName") or "").strip(),
-    }
+def payload_of(res: Dict[str, Any]) -> Dict[str, Any]:
+    data = res.get("data")
+    return data if isinstance(data, dict) else {}
 
 
 def process_account(acc: Dict[str, Any], cache: Dict[str, Any], dump: bool = False) -> Dict[str, Any]:
@@ -405,77 +573,82 @@ def process_account(acc: Dict[str, Any], cache: Dict[str, Any], dump: bool = Fal
         "before": None,
         "after": None,
         "todayGold": None,
+        "monthlyGold": None,
         "rule": "",
         "error": "",
         "cacheHit": False,
     }
 
-    # 1) 登录态：有缓存先复用，失效再重登
+    # 1) 身份 + 登录态（YYB 模式先取码换 user_id）
     data_res: Dict[str, Any] = {}
-    if cached.get("name") or cached.get("level"):
-        result["cacheHit"] = True
-        result["loginText"] = "缓存复用"
-        result["name"] = str(cached.get("name") or "")
-        result["level"] = str(cached.get("level") or "")
-        log(f"   📦 [缓存] 复用会员信息 {result['name'] or acc['remark']}"
-            + (f"（更新于 {cached.get('updated', '-')}）" if cached.get("updated") else ""))
-        data_res = fetch_list(user_id)
-        if is_ok(data_res):
-            log("   ✅ [缓存] 登录态有效，跳过登录请求")
-        elif is_auth_error(data_res):
-            log(f"   ♻️ [缓存] 登录态失效（{brief(msg_of(data_res), 40)}），重新登录")
-            result["cacheHit"] = False
-            data_res = {}
-        else:
-            log(f"   ℹ️ [缓存] 查询未通过：{brief(msg_of(data_res), 40)}")
+    login_data: Dict[str, Any] = {}
+    user_id, identity_text, login_res = resolve_identity(acc, cache)
+    if not user_id:
+        result["loginText"] = identity_text
+        result["error"] = identity_text
+        log(f"   ❌ [登录] {identity_text}")
+        return result
+    result["loginText"] = identity_text
 
-    if not data_res:
+    if login_res is None:
         login_res = do_login(user_id)
-        if not is_ok(login_res):
-            message = msg_of(login_res)
-            result["loginText"] = "版本校验失败" if any(k in message for k in LOGIN_GATE) else "登录失败"
-            result["error"] = f"登录失败：{brief(message, 50)}"
-            if result["cacheHit"]:
-                result["loginText"] = "缓存失效 · " + result["loginText"]
-            log(f"   ❌ [登录] 失败：{brief(message, 60)}")
-            if "版本校验失败" in result["loginText"]:
-                log("   💡 版本校验未通过：重新抓包，用 headers 里的 version 与 Referer 页号替换脚本常量")
-            cache["accounts"].pop(user_id, None)
-            return result
-        payload = login_res.get("data") or {}
-        name = str(payload.get("username") or "").strip() if isinstance(payload, dict) else ""
-        result["loginText"] = "重新登录成功" if result["cacheHit"] else "登录成功"
-        result["name"] = name or result["name"]
-        log("   🔑 [登录] 成功" + (f"　🪪 {result['name']}" if result["name"] else ""))
+        if dump:
+            log("   🧾 [登录] " + json.dumps(login_res, ensure_ascii=False)[:600])
+    if not is_ok(login_res):
+        message = msg_of(login_res)
+        result["loginText"] = "版本校验失败" if any(k in message for k in LOGIN_GATE) else "登录失败"
+        result["error"] = f"登录失败：{brief(message, 50)}"
+        if identity_text in ("缓存复用", "取码登录"):
+            result["loginText"] = f"{identity_text} · " + result["loginText"]
+        log(f"   ❌ [登录] 失败：{brief(message, 60)}")
+        if "版本校验失败" in result["loginText"]:
+            log("   💡 版本校验未通过：重新抓包，用 headers 里的 version 与 Referer 页号替换脚本常量")
+        cache["accounts"].pop(user_id, None)
+        if acc.get("ref"):
+            cache.get("refs", {}).pop(f"{acc['server']}|{acc['ref']}", None)
+        return result
 
-    # 2) 资产（金币/等级以这个接口为准）
+    login_data = payload_of(login_res)
+    name = str(login_data.get("username") or login_data.get("nickname") or "").strip()
+    result["name"] = name or result["name"]
+    if identity_text == "待登录":
+        result["loginText"] = "登录成功"
+    log("   🔐 [登录态] " + result["loginText"] + (f"　🪪 {result['name']}" if result["name"] else ""))
+
+    # 2) 会员信息：等级/经验以资产接口为准，登录返回兜底
     asset_res = fetch_asset(user_id)
     if dump:
-        log("   🧾 [资产] " + json.dumps(asset_res, ensure_ascii=False)[:600])
-    view = asset_view(asset_res) if is_ok(asset_res) else {"gold": None, "level": "", "name": ""}
+        log("   🧾 [资产] " + json.dumps(asset_res, ensure_ascii=False)[:500])
+    asset_data = payload_of(asset_res) if is_ok(asset_res) else {}
     if not is_ok(asset_res):
-        log(f"   ⚠️ [资产] 获取失败：{brief(msg_of(asset_res), 50)}")
-    result["before"] = view["gold"]
-    result["level"] = view["level"] or result["level"]
-    result["name"] = result["name"] or view["name"]
+        log(f"   ℹ️ [资产] 未取到等级/经验：{brief(msg_of(asset_res), 40)}")
+    described = describe_level(login_data, asset_data)
+    if described:
+        result["level"] = described
+    if login_data.get("phone"):
+        log(f"   📱 [手机] {login_data['phone']}")
+    log(f"   👤 [会员] {result['name'] or acc['remark']}　🏅 [等级] {result['level'] or '未知'}")
+
+    before_gold = to_int(login_data.get("gold"))
+    if before_gold is None:
+        before_gold = to_int(asset_data.get("gold"))
+    result["before"] = before_gold
 
     # 3) 签到状态
     if not data_res:
         data_res = fetch_list(user_id)
     if dump:
-        log("   🧾 [列表] " + json.dumps(data_res, ensure_ascii=False)[:800])
+        log("   🧾 [列表] " + json.dumps(data_res, ensure_ascii=False)[:900])
     if not is_ok(data_res):
         result["error"] = f"读取签到信息失败：{brief(msg_of(data_res), 50)}"
         log(f"   ❌ [查询] {result['error']}")
         return result
 
-    data = data_res.get("data") or {}
-    if not result["level"]:
-        result["level"] = str(pick(data, LEVEL_KEYS) or "")
+    data = payload_of(data_res)
+    info = data.get("todaySignInfo") or {}
     if result["before"] is None:
         result["before"] = to_int(data.get("gold"))
-    log(f"   👤 [会员] {result['name'] or acc['remark']}　🏅 [等级] {result['level'] or '未知'}")
-    log(f"   💰 [金币] {fmt_num(result['before'])}")
+    log(f"   💰 [金币] {fmt_num(data.get('gold') if data.get('gold') is not None else result['before'])}")
     log(f"   📅 [状态] {status_line(data)}")
 
     signed_before = is_signed(data)
@@ -501,31 +674,34 @@ def process_account(acc: Dict[str, Any], cache: Dict[str, Any], dump: bool = Fal
             log(f"   ❌ [签到] {result['signText']}")
 
     # 4) 签到后复查
-    after_res = fetch_asset(user_id)
+    after_res = fetch_list(user_id)
     if is_ok(after_res):
-        after_view = asset_view(after_res)
-        result["after"] = after_view["gold"]
-        result["level"] = result["level"] or after_view["level"]
-    after_list = fetch_list(user_id)
-    if is_ok(after_list):
-        data = after_list.get("data") or {}
-        if result["after"] is None:
-            result["after"] = to_int(data.get("gold"))
-        result["todayGold"] = to_int(data.get("todayGold"))
-    if result["after"] is None and result["before"] is not None:
-        result["after"] = result["before"]
-
+        data = payload_of(after_res) or data
+    gold_after = to_int(data.get("gold"))
+    if gold_after is None and not signed_before:
+        after_asset = payload_of(fetch_asset(user_id))
+        gold_after = to_int(after_asset.get("gold"))
+    result["after"] = gold_after if gold_after is not None else result["before"]
+    result["todayGold"] = to_int(data.get("todayGold"))
+    result["monthlyGold"] = to_int(data.get("monthlyGold"))
     result["rule"] = rule_progress(data)
+
     gained = None
     if result["before"] is not None and result["after"] is not None:
         gained = result["after"] - result["before"]
-    if result["todayGold"] or gained:
-        detail = []
-        if result["todayGold"]:
-            detail.append(f"今日 +{result['todayGold']}")
-        if gained:
-            detail.append(f"本轮 +{gained}")
-        log(f"   🪙 [金币] {fmt_num(result['after'])}" + (f"（{' · '.join(detail)}）" if detail else ""))
+    detail = []
+    if result["todayGold"]:
+        detail.append(f"今日 +{result['todayGold']}")
+    if result["monthlyGold"]:
+        detail.append(f"本月 {result['monthlyGold']}")
+    if gained:
+        detail.append(f"本轮 +{gained}")
+    if data.get("nextGold"):
+        detail.append(f"明天 +{fmt_num(data['nextGold'])}")
+    if data.get("maxGoldPerday"):
+        detail.append(f"日上限 {fmt_num(data['maxGoldPerday'])}")
+    if detail:
+        log(f"   🪙 [金币] {fmt_num(result['after'])}（{' · '.join(detail)}）")
     if result["rule"]:
         log(f"   🎁 [奖励] {result['rule']}")
 
@@ -656,13 +832,16 @@ def main() -> int:
     box_line("📮 通知", "开启" if NOTIFY_ENABLED else "关闭")
     box_line("🗂️ 缓存", f"{len(cache['accounts'])} 条 · aiyx_account_cache.json")
     box_line("🔏 签名", "强制 md5" if SIGN_ENABLED else "免签名（被拒自动补签）")
+    yyb_count = sum(1 for a in accounts if a.get("ref"))
+    if yyb_count:
+        box_line("🎫 取码", f"YYB 模式 {yyb_count} 个账号")
     box_bottom()
 
     results: List[Dict[str, Any]] = []
     for acc in accounts:
-        account_frame(acc["index"], len(accounts),
-                      f"标识 {acc['remark']}",
-                      f"userid {acc['remark']}")
+        source = (f"YYB {acc['server']}@{acc['ref']}" if acc.get("ref")
+                  else f"userid {acc['remark']}")
+        account_frame(acc["index"], len(accounts), f"标识 {acc['remark']}", source)
         try:
             result = process_account(acc, cache)
         except Exception as exc:
@@ -722,4 +901,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-#（注：内容由AI生成）
