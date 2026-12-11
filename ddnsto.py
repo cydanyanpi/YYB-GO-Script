@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 # -- coding: utf-8 --
 # -------------------------------
-# @Author : github@wd210010 https://github.com/wd210010/just_for_happy
 # @Time : 2023/2/27 13:23
 # 修正 : 2026-12-11 —— 依据真实抓包(HAR)校正接口 + 支持多路由器续费
 # cron "30 9 */6 * *" script-path=xxx.py,tag=匹配cron用（每6天运行一次）
