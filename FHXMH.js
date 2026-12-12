@@ -1,7 +1,10 @@
 // name: 飞鹤星妈会
-// 版本: v1.1.6（2026-12-09）
-//   调整：冲榜模式下非冲榜账号不再闯关，改为只签到+看排名；冲榜账号照常争前四
-//   新增：FHXMH_RANK_ACCOUNT 指定冲榜账号（争前四）：看排名→算落后分→只提交一局冲进前四
+// 版本: v1.1.8（2026-12-13）
+//   调整：冲榜目标名次由"前四"改为"3-4 名"；FHXMH_RANK_TARGET 支持 3-4 / 3~4 / 单个数字写法
+//   调整：FHXMH_GAME_DATES 日期闸门精确到分钟，兼容纯日期写法
+//         2026-11-26（整天）/ 2026-11-26 10:30（从该时刻到当天结束）/ 2026-11-26 10:30~2026-11-30 18:00（精确窗口）
+//   调整：冲榜模式下非冲榜账号不再闯关，改为只签到+看排名；冲榜账号照常争 3-4 名
+//   新增：FHXMH_RANK_ACCOUNT 指定冲榜账号（争 3-4 名）：看排名→算落后分→只提交一局冲进 3-4 名
 //   调整：取消闯关分数 400 上限；分数区间完全由 FHXMH_GAME_SCORE_RANGE / MIN / MAX 变量控制，不设封顶
 //   新增：FHXMH_ACCOUNT 指定只跑第几个账号（2 / 1,3 / 1-3 / 3-）
 //   优化：启动做 rrx 域名 DNS 自检；闯关 DNS 失败给出容器 DNS 修复提示；
@@ -12,10 +15,12 @@
 // 环境变量（游戏配置）：
 //   FHXMH_ACCOUNT                  可选，只运行第几个账号：2 / 1,3 / 1-3 / 3-（3 到末尾），留空=全部
 //   FHXMH_RANK_ACCOUNT             可选，冲榜账号序号（格式同上）：仅这些账号闯关冲榜（每轮 1 局）；其余账号只签到+看排名、不闯关
-//   FHXMH_RANK_TARGET              冲榜目标名次，默认 4（前四）
+//   FHXMH_RANK_TARGET              冲榜目标名次区间，默认 3-4：支持 3-4 / 3~4 / 单个数字（如 4=前4）
 //   FHXMH_RANK_BUFFER              冲榜额外余量分数，默认 10（确保稳超目标名次）
 //   FHXMH_GAME=1/0                 闯关开关，默认 1 开启；0/false/off 关闭（关闭后仍巡检排行榜，只读不提交）
-//   FHXMH_GAME_DATES               仅在这些日期闯关，例如 2026-11-26 或 2026-11-26~2026-11-30；未命中只检测排名
+//   FHXMH_GAME_DATES               仅在这些日期/时刻闯关（北京时间，精确到分钟）；未命中只检测排名
+//                                 支持：2026-11-26（整天）/ 2026-11-26 10:30（该时刻起至当天结束）
+//                                       / 2026-11-26 10:30~2026-11-30 18:00（精确区间）/ 多个用逗号分隔
 //   FHXMH_GAME_SCORE_RANGE         每局分数区间，一个变量即可，例如 300-800（无上限，可自定义任意区间）
 //   FHXMH_GAME_PLAYS_RANGE         每次每账号局数区间，例如 5-10
 //   FHXMH_GAME_WAIT_RANGE          每局等待秒数区间，例如 30-60
@@ -107,9 +112,14 @@ const BOX_INNER = 46;
 // ====================== 指定运行第几个账号 ======================
 // FHXMH_ACCOUNT 支持：2 / 1,3 / 1-3 / 3-（3 到末尾）/ 留空=全部
 const ACCOUNT_SPEC = String(process.env.FHXMH_ACCOUNT ?? process.env.FHXMH_ACCOUNTS ?? "").trim();
-// FHXMH_RANK_ACCOUNT：指定哪些账号走"冲榜模式"（争前 RANK_TARGET 名），格式同 FHXMH_ACCOUNT
+// FHXMH_RANK_ACCOUNT：指定哪些账号走"冲榜模式"（冲 RANK_LABEL 名），格式同 FHXMH_ACCOUNT
 const RANK_SPEC = String(process.env.FHXMH_RANK_ACCOUNT ?? process.env.FHXMH_RANK_ACCOUNTS ?? "").trim();
-const RANK_TARGET = Math.max(1, Number(process.env.FHXMH_RANK_TARGET || 4) || 4); // 冲榜目标名次，默认前 4
+// 冲榜目标名次区间：支持 "3-4" / "3~4" / 单个数字（如 4=前4，保持旧行为），默认 3-4
+const RANK_TARGET_SPEC = String(process.env.FHXMH_RANK_TARGET || "3-4").trim();
+const RANK_RANGE_M = RANK_TARGET_SPEC.match(/^(\d+)\s*[-~～]\s*(\d+)$/);
+const RANK_TARGET_MIN = Math.max(1, Number(RANK_RANGE_M ? RANK_RANGE_M[1] : RANK_TARGET_SPEC) || 3); // 区间下限（展示用）
+const RANK_TARGET = Math.max(RANK_TARGET_MIN, Number(RANK_RANGE_M ? RANK_RANGE_M[2] : RANK_TARGET_SPEC) || 4); // 达标上限 / 门槛名次
+const RANK_LABEL = RANK_TARGET_MIN === RANK_TARGET ? String(RANK_TARGET) : `${RANK_TARGET_MIN}-${RANK_TARGET}`; // 展示文案
 const RANK_BUFFER = Math.max(0, Number(process.env.FHXMH_RANK_BUFFER || 10) || 0); // 稳超目标名次的余量分，默认 10
 
 function parseAccountIndices(spec, total) {
@@ -277,6 +287,22 @@ function cstDateString(date = new Date()) {
     }
 }
 
+/** 取北京时间日期+时分（精确到分钟，如 2026-11-26 10:30） */
+function cstDateTimeString(date = new Date()) {
+    try {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", hour12: false,
+        }).formatToParts(date);
+        const map = {};
+        for (const p of parts) if (p.type !== "literal") map[p.type] = p.value;
+        return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}`;
+    } catch (e) {
+        const shifted = new Date(date.getTime() + 8 * 3600 * 1000).toISOString();
+        return `${shifted.slice(0, 10)} ${shifted.slice(11, 16)}`;
+    }
+}
+
 function normalizeDateText(text) {
     const m = String(text || "").trim().match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
     if (!m) return null;
@@ -286,48 +312,97 @@ function normalizeDateText(text) {
     return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
-/** 支持单日、多日、日期区间，例如 2026-11-26 或 2026-11-26~2026-11-30 */
-function parseGameDateRule(spec, today) {
+/**
+ * 解析「日期[ 时分]」为 {text, dateIndex, minute}
+ * - dateIndex：该日期自 epoch 起的天数（北京时间当天 00:00 的 UTC 分钟 / 1440）
+ * - minute：-1 表示未指定时刻；否则 0~1439
+ */
+function parseDateTimeText(text) {
+    const raw = String(text || "").trim();
+    const m = raw.match(/^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})(?:\s+(\d{1,2}):(\d{1,2}))?$/);
+    if (!m) return null;
+    const day = normalizeDateText(m[1]);
+    if (!day) return null;
+    const [y, mo, d] = day.split("-").map(Number);
+    const dateIndex = Math.floor(Date.UTC(y, mo - 1, d) / 86400000);
+    let minute = -1;
+    if (m[2] !== undefined) {
+        const h = Number(m[2]), mi = Number(m[3]);
+        if (!Number.isInteger(h) || !Number.isInteger(mi) || h < 0 || h > 23 || mi < 0 || mi > 59) return null;
+        minute = h * 60 + mi;
+    }
+    const text2 = day + (minute >= 0
+        ? ` ${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`
+        : "");
+    return { text: text2, dateIndex, minute };
+}
+
+/**
+ * 转分钟序号。
+ * - 区间内：起点未写时刻按 00:00，终点未写时刻按 23:59
+ * - 单日条目：无论是否带时刻，终点都按当天 23:59（即"该时刻起至当天结束"）
+ */
+function dateMinuteKey(parsed, isEnd, singleDay = false) {
+    if (singleDay && isEnd) return parsed.dateIndex * 1440 + 1439;
+    return parsed.dateIndex * 1440 + (parsed.minute >= 0 ? parsed.minute : (isEnd ? 1439 : 0));
+}
+
+/** 支持单日、多日、日期/时间区间，精确到分钟；例如 2026-11-26 或 2026-11-26 10:30~2026-11-30 18:00 */
+function parseGameDateRule(spec, nowText) {
     const raw = String(spec || "").trim();
     if (!raw) return { ok: true, matched: true, invalid: [] };
-    const todayText = normalizeDateText(today);
-    if (!todayText) return { ok: false, matched: false, invalid: [], error: "无法获取当前日期" };
+    // nowText 必须带时刻；若调用方只给日期则按当天 12:00 处理（兼容旧调用）
+    let now = parseDateTimeText(nowText);
+    if (!now) return { ok: false, matched: false, invalid: [], error: "无法获取当前时间" };
+    if (now.minute < 0) now = { ...now, minute: 720 };
+    const nowKey = now.dateIndex * 1440 + now.minute;
     const tokens = raw.split(/[,，;；\n\r]+/).map(s => s.trim()).filter(Boolean);
     const invalid = [];
     const valid = [];
     let matched = false;
+    // 区间正则：两端都是完整「日期[ 时分]」，避免日期里的 - 被误当分隔符
+    const DATE_RE = "\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}(?:\\s+\\d{1,2}:\\d{1,2})?";
+    const rangeRe = new RegExp(`^(${DATE_RE})\\s*(?:~|～|至|到|—|–|--|-)\\s*(${DATE_RE})$`);
     for (const token of tokens) {
-        const rangeMatch = token.match(/^(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})\s*(?:~|～|至|到|—|–|--|-)\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})$/);
+        const rangeMatch = token.match(rangeRe);
         if (rangeMatch) {
-            let start = normalizeDateText(rangeMatch[1]);
-            let end = normalizeDateText(rangeMatch[2]);
+            const start = parseDateTimeText(rangeMatch[1]);
+            const end = parseDateTimeText(rangeMatch[2]);
             if (!start || !end) {
                 invalid.push(token);
                 continue;
             }
-            if (start > end) [start, end] = [end, start];
-            valid.push(`${start}~${end}`);
-            if (todayText >= start && todayText <= end) matched = true;
+            const a = dateMinuteKey(start, false);
+            const b = dateMinuteKey(end, true);
+            if (a > b) {
+                invalid.push(token);
+                continue;
+            }
+            valid.push(`${start.text}~${end.text}`);
+            if (nowKey >= a && nowKey <= b) matched = true;
             continue;
         }
-        const day = normalizeDateText(token);
-        if (!day) {
+        const single = parseDateTimeText(token);
+        if (!single) {
             invalid.push(token);
             continue;
         }
-        valid.push(day);
-        if (day === todayText) matched = true;
+        valid.push(single.text);
+        const a = dateMinuteKey(single, false);  // 单日：00:00；带时刻：该时刻
+        const b = dateMinuteKey(single, true);   // 单日：23:59；带时刻：当天 23:59
+        if (nowKey >= a && nowKey <= b) matched = true;
     }
-    if (!valid.length) return { ok: false, matched: false, invalid, error: "日期格式无法识别" };
-    return { ok: true, matched, invalid, valid, today: todayText };
+    if (!valid.length) return { ok: false, matched: false, invalid, error: "日期/时间格式无法识别" };
+    return { ok: true, matched, invalid, valid, now: nowText };
 }
 
 const GAME_ON = !["0", "false", "off", "no"].includes(
     String(process.env.FHXMH_GAME ?? "1").trim().toLowerCase()
 );
 const GAME_DATE_SPEC = String(process.env.FHXMH_GAME_DATES ?? process.env.FHXMH_GAME_DATE ?? "").trim();
-const GAME_DATE_TODAY = cstDateString();
-const GAME_DATE_RULE = parseGameDateRule(GAME_DATE_SPEC, GAME_DATE_TODAY);
+const GAME_DATE_NOW = cstDateTimeString();
+const GAME_DATE_TODAY = GAME_DATE_NOW.slice(0, 10);
+const GAME_DATE_RULE = parseGameDateRule(GAME_DATE_SPEC, GAME_DATE_NOW);
 const GAME_DATE_MATCHED = !GAME_DATE_SPEC || GAME_DATE_RULE.matched;
 const GAME_ACTIVE = GAME_ON && GAME_DATE_RULE.ok && GAME_DATE_MATCHED;
 const GAME_SKIP_REASON = !GAME_ON
@@ -335,7 +410,7 @@ const GAME_SKIP_REASON = !GAME_ON
     : !GAME_DATE_RULE.ok
         ? `游戏日期配置无效（${GAME_DATE_RULE.error}）`
         : GAME_DATE_SPEC && !GAME_DATE_MATCHED
-            ? `今天 ${GAME_DATE_TODAY} 不在游戏日期内`
+            ? `当前 ${GAME_DATE_NOW} 不在游戏时间窗口内`
             : "";
 // 鹤小飞超级大闯关真实链路：momclub token -> ca.rrx.cn 换取 rrx JWT -> resactiviy 闯关接口
 const RRX_CA = (process.env.FHXMH_RRX_CA || "https://ca.rrx.cn").replace(/\/+$/, "");
@@ -641,7 +716,7 @@ class FeiheMom {
     }
 
     /** 排行榜：myself.rankNum 即当前名次；上游偶发 503，重试 3 次
-     *  附带 targetScore = 第 RANK_TARGET 名的总分（用于冲榜算分差），取不到则为 0 */
+     *  附带 targetScore = 第 RANK_LABEL 名区间的门槛（第 RANK_TARGET 名）总分，取不到则为 0 */
     async getRankInfo(auth) {
         const url = `${RRX_GAME_BASE}/getRankList?${this.rrxQuery()}&activityGuid=${RRX_ACT}&activityType=702`;
         for (let i = 0; i < 3; i++) {
@@ -651,7 +726,7 @@ class FeiheMom {
                 const d = body.data || {};
                 const me = d.myself || {};
                 const list = Array.isArray(d.list) ? d.list : [];
-                // 定位第 RANK_TARGET 行：优先按 rankNum 精确匹配，否则按数组下标兜底
+                // 定位区间门槛名次（第 RANK_TARGET 名）那一行：优先按 rankNum 精确匹配，否则按数组下标兜底
                 let targetScore = 0;
                 let targetRow = list.find(row => Number(row && (row.rankNum ?? row.rank ?? row.ranking)) === RANK_TARGET);
                 if (!targetRow) {
@@ -676,19 +751,19 @@ class FeiheMom {
         return { rank: 0, totalScore: 0, playCount: 0, isCheat: "0", total: 0, targetScore: 0, targetRank: RANK_TARGET };
     }
 
-    /** 冲榜模式：查排名 → 算与前 RANK_TARGET 名的分差 → 只提交一局，使总分超过目标名次
+    /** 冲榜模式：查排名 → 算与第 RANK_TARGET 名（区间门槛）的分差 → 只提交一局，使总分进入 RANK_LABEL 名区间
      *  @param auth rrx 鉴权；@param maxData getPlayMaxLevel 返回；@param rank getRankInfo 返回 */
     async pushToTop(auth, maxData, rank) {
         try {
             if (rank.rank > 0 && rank.rank <= RANK_TARGET) {
-                return { ok: true, skipped: true, text: `已在目标前 ${RANK_TARGET} 名（第 ${rank.rank} 名），无需冲榜` };
+                return { ok: true, skipped: true, text: `已在目标 ${RANK_LABEL} 名区间（第 ${rank.rank} 名），无需冲榜` };
             }
-            // 读取第 RANK_TARGET 名的总分作为要超越的门槛
+            // 读取门槛名次（第 RANK_TARGET 名）的总分作为要超越的分数
             const topScore = Number(rank.targetScore || 0);
             if (!topScore) {
                 return {
                     ok: false,
-                    text: `未能读取第 ${RANK_TARGET} 名的分数（榜单可能不足 ${RANK_TARGET} 人），本次不提交`,
+                    text: `未能读取第 ${RANK_LABEL} 名的分数（榜单可能不足 ${RANK_TARGET} 人），本次不提交`,
                 };
             }
             const myScore = Number(rank.totalScore || 0);
@@ -696,7 +771,7 @@ class FeiheMom {
             // 提交后要让累计总分至少超过目标一名：本局分数 = 落后分 + 余量（至少 1 分）
             let forceScore = gap + RANK_BUFFER;
             if (forceScore < 1) forceScore = 1;
-            console.log(`   🎯 [冲榜] 目标前 ${RANK_TARGET} 名门槛 ${topScore} 分，当前 ${myScore} 分，落后 ${gap} 分`);
+            console.log(`   🎯 [冲榜] 目标 ${RANK_LABEL} 名（门槛第 ${RANK_TARGET} 名 ${topScore} 分），当前 ${myScore} 分，落后 ${gap} 分`);
             console.log(`   🎯 [冲榜] 本轮只提交 1 局，强制分数 ${forceScore}（含余量 ${RANK_BUFFER}），提交后预计总分 ${myScore + forceScore}`);
 
             const played = Number(maxData.playMaxLevel || 0);
@@ -706,7 +781,7 @@ class FeiheMom {
             const one = await this.playOneGame(auth, level, forceScore);
             if (!one.ok) return { ok: false, text: `冲榜提交失败（${one.error}）` };
 
-            // 提交后再查一次排名，确认是否进入前 RANK_TARGET
+            // 提交后再查一次排名，确认是否进入 RANK_LABEL 名区间
             let after = null;
             try { after = await this.getRankInfo(auth); } catch (e) { /* 排名复查失败不影响提交结果 */ }
             const reached = after && after.rank > 0 && after.rank <= RANK_TARGET;
@@ -715,7 +790,7 @@ class FeiheMom {
                 : "提交后排名复查失败";
             return {
                 ok: true,
-                text: `冲榜提交 ${forceScore} 分（第 ${level} 关${one.pass ? "通关" : "未通关"}）｜${rankText}${reached ? ` ✅已进入前 ${RANK_TARGET}` : ` ⚠️未进入前 ${RANK_TARGET}`}`,
+                text: `冲榜提交 ${forceScore} 分（第 ${level} 关${one.pass ? "通关" : "未通关"}）｜${rankText}${reached ? ` ✅已进入 ${RANK_LABEL} 名` : ` ⚠️未进入 ${RANK_LABEL} 名`}`,
             };
         } catch (e) {
             const msg = e && e.message ? e.message : String(e);
@@ -724,7 +799,7 @@ class FeiheMom {
     }
 
     /** 鹤小飞超级大闯关：取 JWT → 查可玩关卡 → 开局 → 提交成绩 → 领奖机会
-     *  rankPush=true 时走冲榜模式（只提交一局，分数按与前 RANK_TARGET 名的分差计算） */
+     *  rankPush=true 时走冲榜模式（只提交一局，分数按与区间门槛第 RANK_TARGET 名的分差计算） */
     async playGame(profile, rankPush = false, rankOnly = false) {
         if (!GAME_ACTIVE || rankOnly) {
             // 只读模式：游戏关闭/未到日期，或该账号为非冲榜账号——只巡检排行榜，不提交成绩
@@ -756,7 +831,7 @@ class FeiheMom {
                 console.log(`   🏅 [游戏] 当前排名第 ${rank.rank}${rank.totalScore ? `，总分 ${rank.totalScore}` : ""}，已玩 ${rank.playCount} 局`);
             }
 
-            // ===== 冲榜模式：看排名 → 算落后分 → 只提交一局冲进前 RANK_TARGET =====
+            // ===== 冲榜模式：看排名 → 算落后分 → 只提交一局冲进 RANK_LABEL 名区间 =====
             if (rankPush) return await this.pushToTop(auth, maxData, rank);
 
             if (rank.rank > 0 && rank.rank <= GAME_TOP_SKIP) {
@@ -1050,7 +1125,7 @@ function deltaText(before, after) {
         console.log(`   ⚠️ [账号] 以下序号无效已忽略：${selection.invalid.join("、")}（有效范围 1~${SERVERS.length}）`);
     }
 
-    // 解析“冲榜账号”：在这些账号上走争前 RANK_TARGET 模式，其余账号照常闯关
+    // 解析“冲榜账号”：在这些账号上走冲 RANK_LABEL 名模式，其余账号照常闯关
     const rankSelection = parseAccountIndices(RANK_SPEC, SERVERS.length);
     const rankSet = new Set(RANK_SPEC ? rankSelection.indices : []);
     if (RANK_SPEC && rankSet.size === 0) {
@@ -1067,15 +1142,25 @@ function deltaText(before, after) {
         ? `全部 ${SERVERS.length} 个`
         : `第 ${selection.indices.join("、")} 个（共 ${SERVERS.length} 个，跳过 ${SERVERS.length - selection.indices.length} 个）`);
     boxLine("💾 缓存", "fhxmh_token_cache.json");
-    boxLine("🎮 开关", GAME_ACTIVE ? "开启" : !GAME_ON ? "关闭（仍检测排名）" : !GAME_DATE_RULE.ok ? "日期配置无效（仅检测排名）" : "未到指定日期（仅检测排名）");
-    boxLine("📅 日期", GAME_DATE_SPEC || "不限制");
-    boxLine("📅 今日", GAME_DATE_TODAY);
-    boxLine("🎮 分数", GAME_ACTIVE ? (GAME_SCORE > 0 ? `固定 ${GAME_SCORE}` : `${GAME_SCORE_MIN}~${GAME_SCORE_MAX} 随机/局`) : "未开启");
-    boxLine("🎯 冲榜", rankSet.size
-        ? `第 ${[...rankSet].join("、")} 个 → 争前 ${RANK_TARGET}（分差+${RANK_BUFFER}，1 局）；其余 ${SERVERS.length - rankSet.size} 个仅看排名`
+    boxLine("🎮 开关", GAME_ACTIVE ? "开启" : !GAME_ON ? "关闭（仍检测排名）" : !GAME_DATE_RULE.ok ? "日期配置无效（仅检测排名）" : "未到指定时间（仅检测排名）");
+    boxLine("📅 时间窗", GAME_DATE_SPEC || "不限制");
+    boxLine("🕒 当前", `${GAME_DATE_NOW}（北京时间）`);
+    if (GAME_DATE_RULE.invalid && GAME_DATE_RULE.invalid.length) {
+        boxLine("⚠️ 无效项", GAME_DATE_RULE.invalid.join("、"));
+    }
+    const rankMode = rankSet.size > 0; // 冲榜模式：分数/局数随机区间不再使用（冲榜自动算分差、固定 1 局）
+    boxLine("🎮 分数", !GAME_ACTIVE ? "未开启"
+        : rankMode ? "冲榜按分差自动算（不设上限）"
+            : (GAME_SCORE > 0 ? `固定 ${GAME_SCORE}` : `${GAME_SCORE_MIN}~${GAME_SCORE_MAX} 随机/局`));
+    boxLine("🎯 冲榜", rankMode
+        ? `第 ${[...rankSet].join("、")} 个 → 冲 ${RANK_LABEL} 名（分差+${RANK_BUFFER}，1 局）；其余 ${SERVERS.length - rankSet.size} 个仅看排名`
         : "未指定（全部照常闯关）");
-    boxLine("🎮 局数", GAME_ACTIVE ? (GAME_PLAYS > 0 ? `固定 ${GAME_PLAYS} 局/账号` : `${GAME_PLAYS_MIN}~${GAME_PLAYS_MAX} 局随机/账号`) : "未开启");
-    boxLine("⏳ 等待", GAME_ACTIVE ? `${GAME_WAIT_MIN}~${GAME_WAIT_MAX}s 随机/局` : "未开启");
+    boxLine("🎮 局数", !GAME_ACTIVE ? "未开启"
+        : rankMode ? "冲榜 1 局/账号；其余不闯关"
+            : (GAME_PLAYS > 0 ? `固定 ${GAME_PLAYS} 局/账号` : `${GAME_PLAYS_MIN}~${GAME_PLAYS_MAX} 局随机/账号`));
+    boxLine("⏳ 等待", !GAME_ACTIVE ? "未开启"
+        : rankMode ? `${GAME_WAIT_MIN}~${GAME_WAIT_MAX}s（仅冲榜那 1 局）`
+            : `${GAME_WAIT_MIN}~${GAME_WAIT_MAX}s 随机/局`);
     boxLine("🌐 网络", "直连（未接代理）");
     boxLine("🔎 DNS", dnsBad.length ? `rrx 域名解析失败 ${dnsBad.length} 个` : "正常");
     boxBottom();
@@ -1092,7 +1177,7 @@ function deltaText(before, after) {
         const isRank = rankSet.has(idx);
         // 只有配置了冲榜账号时，其余账号才降级为“只看排名”；未配置则全部照常闯关
         const rankOnly = RANK_SPEC !== "" && !isRank;
-        const roleTag = isRank ? ` [冲榜·争前${RANK_TARGET}]` : rankOnly ? " [仅看排名]" : "";
+        const roleTag = isRank ? ` [冲榜·冲${RANK_LABEL}名]` : rankOnly ? " [仅看排名]" : "";
         const label = `标识 ${entry.ref || "-"}` + (entry.note ? `（${entry.note}）` : "") + roleTag;
         accountFrame(idx, SERVERS.length, label, SERVERS[idx - 1]);
         const res = await runAccount(SERVERS[idx - 1], idx, isRank, rankOnly);
