@@ -1,5 +1,6 @@
 // name: 飞鹤星妈会
-// 版本: v1.1.8（2026-12-13）
+// 版本: v1.1.9（2026-12-13）
+//   新增：积分小任务自动做——阅览北纬47°好物(+1/天)、玩连连看小游戏(+5/周)；抓包确认 receive→complete 即发分
 //   调整：冲榜目标名次由"前四"改为"3-4 名"；FHXMH_RANK_TARGET 支持 3-4 / 3~4 / 单个数字写法
 //   调整：FHXMH_GAME_DATES 日期闸门精确到分钟，兼容纯日期写法
 //         2026-11-26（整天）/ 2026-11-26 10:30（从该时刻到当天结束）/ 2026-11-26 10:30~2026-11-30 18:00（精确窗口）
@@ -18,6 +19,9 @@
 //   FHXMH_RANK_TARGET              冲榜目标名次区间，默认 3-4：支持 3-4 / 3~4 / 单个数字（如 4=前4）
 //   FHXMH_RANK_BUFFER              冲榜额外余量分数，默认 10（确保稳超目标名次）
 //   FHXMH_GAME=1/0                 闯关开关，默认 1 开启；0/false/off 关闭（关闭后仍巡检排行榜，只读不提交）
+//   FHXMH_POINTS_TASKS=1/0         积分小任务开关，默认 1 开启（北纬47°+1/天、连连看+5/周）
+//   FHXMH_POINTS_WAIT              积分任务上报前模拟浏览的等待秒数，默认 3
+//   FHXMH_DUMP_TODOS=1             调试：完整打印任务列表接口原始响应（只读，研究任务自动化用）
 //   FHXMH_GAME_DATES               仅在这些日期/时刻闯关（北京时间，精确到分钟）；未命中只检测排名
 //                                 支持：2026-11-26（整天）/ 2026-11-26 10:30（该时刻起至当天结束）
 //                                       / 2026-11-26 10:30~2026-11-30 18:00（精确区间）/ 多个用逗号分隔
@@ -121,6 +125,16 @@ const RANK_TARGET_MIN = Math.max(1, Number(RANK_RANGE_M ? RANK_RANGE_M[1] : RANK
 const RANK_TARGET = Math.max(RANK_TARGET_MIN, Number(RANK_RANGE_M ? RANK_RANGE_M[2] : RANK_TARGET_SPEC) || 4); // 达标上限 / 门槛名次
 const RANK_LABEL = RANK_TARGET_MIN === RANK_TARGET ? String(RANK_TARGET) : `${RANK_TARGET_MIN}-${RANK_TARGET}`; // 展示文案
 const RANK_BUFFER = Math.max(0, Number(process.env.FHXMH_RANK_BUFFER || 10) || 0); // 稳超目标名次的余量分，默认 10
+
+// ====================== 积分小任务（阅览北纬47° / 连连看） ======================
+// 抓包确认：BROWSE_PAGE 类型，receive → complete 即发分，服务端不校验微信侧真实行为
+const POINTS_TASKS_ON = !/^(0|false|off|no)$/i.test(String(process.env.FHXMH_POINTS_TASKS ?? "1").trim()); // 默认开启
+const POINTS_TASKS_WAIT = Math.max(0, Number(process.env.FHXMH_POINTS_WAIT || 3) || 0); // complete 前模拟浏览的等待秒数，默认 3
+// 任务定义：从 todo/list 的 taskTodo 里按 id 精确匹配，避免名称/ID 变动误伤
+const POINTS_TASK_DEFS = [
+    { id: 1179, name: "阅览北纬47°好物小程序", credits: 1 },
+    { id: 1139, name: "玩一玩连连看小游戏", credits: 5 },
+];
 
 function parseAccountIndices(spec, total) {
     const raw = String(spec || "").trim();
@@ -242,6 +256,8 @@ function findFirst(obj, predicate, depth = 0) {
 
 // ====================== 业务逻辑 ======================
 const API_BASE = (process.env.FHXMH_API_BASE || "https://momclub.feihe.com/capis").replace(/\/+$/, "");
+// 调试：把 /c/activity/todo/list 的原始响应完整打印（仅日志，不改任何行为），用于研究任务自动化
+const DUMP_TODOS = /^(1|true|yes|on)$/i.test(String(process.env.FHXMH_DUMP_TODOS || "").trim());
 function envNumber(name, fallback) {
     const raw = process.env[name];
     if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
@@ -628,6 +644,12 @@ class FeiheMom {
             allowFail: true,
         });
         const body = todo?.data?.data ?? todo?.data ?? {};
+        if (DUMP_TODOS) {
+            console.log("   🔍 [调试] ========== /c/activity/todo/list 原始响应开始 ==========");
+            try { console.log(JSON.stringify(todo?.data ?? todo, null, 2)); }
+            catch (e) { console.log(short(JSON.stringify(todo?.data ?? todo), 8000)); }
+            console.log("   🔍 [调试] ========== /c/activity/todo/list 原始响应结束 ==========");
+        }
         const checkTodo =
             body.checkInTodo ||
             findFirst(body, (item) => item && typeof item === "object" && (item.checkInExtra || /签到|打卡|check/i.test(`${item.taskName || item.name || item.title || ""}`)));
@@ -661,6 +683,63 @@ class FeiheMom {
             text: already ? `今日已签到（${msg}）` : (success ? `签到成功${msg && !/^签到成功/.test(msg) ? `（${msg}）` : ""}` : `签到失败：${msg || short(sign.data, 120)}`),
             scoreAfter: after.score,
         };
+    }
+
+    /** 积分小任务：阅览北纬47° / 连连看。
+     *  抓包确认链路：todo/list 看状态 → todo/receive 领资格 → 等待 → todo/complete 发分。
+     *  BROWSE_PAGE 类型，服务端只认 activityId，不校验微信侧真实行为。 */
+    async doPointsTasks() {
+        if (!POINTS_TASKS_ON) return { text: "", lines: [] };
+        const lines = [];
+        let todo;
+        try {
+            todo = await this.api({
+                path: "/c/activity/todo/list",
+                data: { mockTime: Date.now(), includeTasks: true },
+                allowFail: true,
+            });
+        } catch (e) {
+            return { text: `积分任务状态查询失败（${brief(e && e.message ? e.message : String(e))}）`, lines: [] };
+        }
+        const body = todo?.data?.data ?? todo?.data ?? {};
+        const taskList = Array.isArray(body.taskTodo) ? body.taskTodo : [];
+
+        for (const def of POINTS_TASK_DEFS) {
+            const row = taskList.find(t => Number(t && t.id) === def.id) || null;
+            const extra = (row && (row.taskTodoExtra || {})) || {};
+            const doneCount = Number(extra.completeCount || 0);
+            const limitCount = Number(extra.completeLimit || 1);
+            const credits = extra.credits || def.credits;
+            // 已完成本周期次数则跳过（服务端也会兜底，这里减少无效请求）
+            if (row && doneCount >= limitCount) {
+                lines.push(`${def.name}：本周期已完成（${doneCount}/${limitCount}）`);
+                continue;
+            }
+            try {
+                const recv = await this.api({
+                    method: "POST",
+                    path: "/c/activity/todo/receive",
+                    data: { activityId: def.id, mockTime: Date.now() },
+                    allowFail: true,
+                });
+                if (!(recv.ok || String(recv.data?.code) === "000000")) {
+                    lines.push(`${def.name}：领取资格失败（${short(recv.data, 80)}）`);
+                    continue;
+                }
+                if (POINTS_TASKS_WAIT > 0) await sleep(POINTS_TASKS_WAIT * 1000);
+                const done = await this.api({
+                    method: "POST",
+                    path: "/c/activity/todo/complete",
+                    data: { activityId: def.id, mockTime: Date.now() },
+                    allowFail: true,
+                });
+                const okDone = done.ok || String(done.data?.code) === "000000";
+                lines.push(`${def.name}：${okDone ? `完成 +${credits} 分` : `上报失败（${short(done.data, 80)}）`}`);
+            } catch (e) {
+                lines.push(`${def.name}：异常（${brief(e && e.message ? e.message : String(e))}）`);
+            }
+        }
+        return { text: lines.join("；"), lines };
     }
 
     /** rrx 侧鉴权：ca.rrx.cn 由服务端下发签名 SSO 跳转，跟随后即可拿到 JWT Cookie */
@@ -997,7 +1076,7 @@ async function runAccount(entry, index, rankPush = false, rankOnly = false) {
     const runner = new FeiheMom(entry);
     const result = {
         index, ref: runner.ref, note: runner.note,
-        name: "", scoreBefore: null, scoreAfter: null, signText: "", gameText: "", gameOk: true, partial: false, ok: true, error: "",
+        name: "", scoreBefore: null, scoreAfter: null, signText: "", gameText: "", pointsText: "", gameOk: true, partial: false, ok: true, error: "",
     };
     let usedCache = !!(readTokenCache()[runner.key] || {}).accessToken;
 
@@ -1029,6 +1108,11 @@ async function runAccount(entry, index, rankPush = false, rankOnly = false) {
             result.signText = signInfo.text;
             result.scoreAfter = signInfo.scoreAfter;
             console.log(`   ${signInfo.ok ? "✅" : "❌"} [签到] ${signInfo.text}`);
+
+            // 积分小任务：阅览北纬47° / 连连看（独立于签到与闯关，失败不影响账号成功）
+            const pointsInfo = await runner.doPointsTasks();
+            result.pointsText = pointsInfo.text || "";
+            if (result.pointsText) console.log(`   🎁 [积分任务] ${result.pointsText}`);
 
             const game = await runner.playGame({ name: profile.name, memberId: profile.memberId, score: signInfo.scoreAfter }, rankPush, rankOnly);
             result.gameText = game.skipped && /当前无游戏任务/.test(game.text || "") ? "" : (game.text || "");
@@ -1155,6 +1239,7 @@ function deltaText(before, after) {
     boxLine("🎯 冲榜", rankMode
         ? `第 ${[...rankSet].join("、")} 个 → 冲 ${RANK_LABEL} 名（分差+${RANK_BUFFER}，1 局）；其余 ${SERVERS.length - rankSet.size} 个仅看排名`
         : "未指定（全部照常闯关）");
+    boxLine("🎁 积分任务", POINTS_TASKS_ON ? `北纬47°/连连看（等待 ${POINTS_TASKS_WAIT}s）` : "未开启");
     boxLine("🎮 局数", !GAME_ACTIVE ? "未开启"
         : rankMode ? "冲榜 1 局/账号；其余不闯关"
             : (GAME_PLAYS > 0 ? `固定 ${GAME_PLAYS} 局/账号` : `${GAME_PLAYS_MIN}~${GAME_PLAYS_MAX} 局随机/账号`));
@@ -1198,6 +1283,7 @@ function deltaText(before, after) {
         const scoreLine = deltaText(r.scoreBefore, r.scoreAfter) || `${r.scoreAfter ?? r.scoreBefore ?? "未知"}`;
         console.log(`   💰 [积分] ${scoreLine}`);
         console.log(`   📅 [签到] ${r.signText || (r.ok ? "已完成" : "未完成")}`);
+        if (r.pointsText) console.log(`   🎁 [积分任务] ${r.pointsText}`);
         if (r.gameText) console.log(`   🎮 [游戏] ${r.gameText}`);
         if (!r.ok) console.log(`   ⚠️ [失败] ${brief(r.error)}`);
         else if (r.partial) console.log("   ℹ️ [备注] 签到已成功，闯关未完成（不影响本账号成功）");
@@ -1216,7 +1302,7 @@ function deltaText(before, after) {
     boxBottom();
 
     const content = results.map(r => `${r.ok ? "✅" : "❌"} 账号${r.index} ${r.ref || "-"}` + (r.note ? `（${r.note}）` : "") +
-        `\n会员：${r.name || "未知"}\n积分：${deltaText(r.scoreBefore, r.scoreAfter) || (r.scoreAfter ?? r.scoreBefore ?? "未知")}\n签到：${r.signText || (r.ok ? "已完成" : "未完成")}${r.gameText ? `\n游戏：${brief(r.gameText, 120)}` : ""}${r.partial ? "\n备注：签到成功，闯关未完成" : ""}` +
+        `\n会员：${r.name || "未知"}\n积分：${deltaText(r.scoreBefore, r.scoreAfter) || (r.scoreAfter ?? r.scoreBefore ?? "未知")}\n签到：${r.signText || (r.ok ? "已完成" : "未完成")}${r.pointsText ? `\n积分任务：${brief(r.pointsText, 120)}` : ""}${r.gameText ? `\n游戏：${brief(r.gameText, 120)}` : ""}${r.partial ? "\n备注：签到成功，闯关未完成" : ""}` +
         (r.ok ? "" : `\n失败：${r.error}`)).join("\n\n");
 
     if (NOTIFY_ON) {
