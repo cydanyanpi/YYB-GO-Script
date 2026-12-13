@@ -1,27 +1,29 @@
 // name: 飞鹤星妈会
-// 版本: v1.1.9（2026-12-13）
-//   新增：积分小任务自动做——阅览北纬47°好物(+1/天)、玩连连看小游戏(+5/周)；抓包确认 receive→complete 即发分
-//   调整：冲榜目标名次由"前四"改为"3-4 名"；FHXMH_RANK_TARGET 支持 3-4 / 3~4 / 单个数字写法
-//   调整：FHXMH_GAME_DATES 日期闸门精确到分钟，兼容纯日期写法
-//         2026-11-26（整天）/ 2026-11-26 10:30（从该时刻到当天结束）/ 2026-11-26 10:30~2026-11-30 18:00（精确窗口）
-//   调整：冲榜模式下非冲榜账号不再闯关，改为只签到+看排名；冲榜账号照常争 3-4 名
-//   新增：FHXMH_RANK_ACCOUNT 指定冲榜账号（争 3-4 名）：看排名→算落后分→只提交一局冲进 3-4 名
-//   调整：取消闯关分数 400 上限；分数区间完全由 FHXMH_GAME_SCORE_RANGE / MIN / MAX 变量控制，不设封顶
-//   新增：FHXMH_ACCOUNT 指定只跑第几个账号（2 / 1,3 / 1-3 / 3-）
-//   优化：启动做 rrx 域名 DNS 自检；闯关 DNS 失败给出容器 DNS 修复提示；
-//         闯关失败不再把整个账号判失败（签到成功即算成功，游戏异常单独统计）
-//   修复：登录缺 /ma/login 回落、code 失效换码重试、缓存校验区分鉴权失败与网络抖动、
-//         PushPlus 变量名笔误（PLUSPLUS_TOKEN → PUSHPLUS_TOKEN）、中文/emoji 边框错位
+// 版本: v1.3.1（2026-12-13）
+// v1.3.1：防御战新增两个变量——FHXMH_DEFEND_PLAYS（局数，10固定 / 1-20随机）、
+//         FHXMH_DEFEND_SCORE（单局分数，3000固定 / 100-5000随机）；设置为逐局提交模式，不设沿用分差冲榜
+// 功能：多账号签到 + 积分小任务（北纬47°+1/天、连连看+5/周）+ 大闯关冲榜（争3-4名）
+//       + 连连看 pmall 闯关（逐关 startLevel/complete，到达 FHXMH_LLK_STOP_LEVEL 停）
+//       + 鹤小飞防御战冲榜（rrx 记分制，独立开关 FHXMH_DEFEND，查榜→算分差→提交一局→复查）
+//       + 三类奖励领取（登录[1]/通关[3]/累计5关转盘[2]）+ DNS 自检 + 青龙/PushPlus 通知
+// v1.3.0：① 执行/汇总/通知顺序调整为 大闯关→防御战→连连看（原连连看在最前）；
+//         ② 日志标签 [游戏]→[大闯关]，明确游戏名；③ 防御战四套变量完全独立——
+//         目标名次(FHXMH_DEFEND_RANK_TARGET)/余量(RANK_BUFFER)/账号(RANK_ACCOUNT)/时间窗(DATES)/调试(DEBUG)，
+//         均不再读大闯关的 FHXMH_RANK_* / FHXMH_GAME_DATES / FHXMH_DEBUG
+// 详细更新历史见同目录 FHXMH.js.bak-v1.2.8 头部注释
 // cron: 8 15,3 * * *
-// 环境变量（游戏配置）：
+// ===================== 环境变量说明（按功能分组） =====================
+//
+// 【通用】
 //   FHXMH_ACCOUNT                  可选，只运行第几个账号：2 / 1,3 / 1-3 / 3-（3 到末尾），留空=全部
-//   FHXMH_RANK_ACCOUNT             可选，冲榜账号序号（格式同上）：仅这些账号闯关冲榜（每轮 1 局）；其余账号只签到+看排名、不闯关
+//   FHXMH_NOTIFY=0                 关闭青龙/PushPlus 通知
+//   FHXMH_DUMP_TODOS=1             调试：完整打印任务列表接口原始响应（只读，研究任务自动化用）
+//
+// 【超级大闯关】（rrx 关卡制，争 3-4 名）
+//   FHXMH_GAME=1/0                超级大闯关开关，默认 1 开启；0/false/off 关闭（关闭后仍巡检排行榜，只读不提交）
+//   FHXMH_RANK_ACCOUNT             可选，冲榜账号序号（格式同 FHXMH_ACCOUNT）：仅这些账号闯关冲榜；其余账号只签到+看排名、不闯关
 //   FHXMH_RANK_TARGET              冲榜目标名次区间，默认 3-4：支持 3-4 / 3~4 / 单个数字（如 4=前4）
 //   FHXMH_RANK_BUFFER              冲榜额外余量分数，默认 10（确保稳超目标名次）
-//   FHXMH_GAME=1/0                 闯关开关，默认 1 开启；0/false/off 关闭（关闭后仍巡检排行榜，只读不提交）
-//   FHXMH_POINTS_TASKS=1/0         积分小任务开关，默认 1 开启（北纬47°+1/天、连连看+5/周）
-//   FHXMH_POINTS_WAIT              积分任务上报前模拟浏览的等待秒数，默认 3
-//   FHXMH_DUMP_TODOS=1             调试：完整打印任务列表接口原始响应（只读，研究任务自动化用）
 //   FHXMH_GAME_DATES               仅在这些日期/时刻闯关（北京时间，精确到分钟）；未命中只检测排名
 //                                 支持：2026-11-26（整天）/ 2026-11-26 10:30（该时刻起至当天结束）
 //                                       / 2026-11-26 10:30~2026-11-30 18:00（精确区间）/ 多个用逗号分隔
@@ -35,7 +37,42 @@
 //   FHXMH_GAME_PLAYS               可选，设置后固定局数，覆盖随机局数
 //   FHXMH_GAME_LEVEL               可选，指定起始关卡；0 = 自动
 //   FHXMH_GAME_ACTIVITY_GUID       活动 GUID，默认 jntkxkaa
-//   FHXMH_NOTIFY=0                 关闭青龙/PushPlus 通知
+//
+// 【鹤小飞防御战】（rrx 记分制，独立于大闯关）
+//   FHXMH_DEFEND=1/0              鹤小飞防御战开关，默认 0 关闭；设 1 开启（与大闯关/连连看互不干扰）
+//                                 流程：查排名→按分差或按配置逐局提交→复查名次；非冲榜账号只查排名
+//                                 ★ 防御战变量全部独立，不读大闯关的 FHXMH_RANK_* / FHXMH_GAME_DATES / FHXMH_DEBUG
+//   FHXMH_DEFEND_ACCOUNT           防御战冲榜账号名单（格式同 FHXMH_ACCOUNT），留空=全部冲榜；其余账号仅查排名
+//   FHXMH_DEFEND_RANK_TARGET       防御战目标名次区间，默认 3-4（支持 3-4 / 3~4 / 单个数字）
+//   FHXMH_DEFEND_RANK_BUFFER       防御战余量分，默认 10
+//   FHXMH_DEFEND_DATES             防御战独立时间窗口（格式同 FHXMH_GAME_DATES），留空=不限制；未命中只查排名不提交
+//   FHXMH_DEFEND_PLAYS             防御战每次运行提交局数，默认 1；单值(10=固定)或区间(1-20=随机)，上限 20
+//   FHXMH_DEFEND_SCORE             防御战单局分数，默认 0=按分差；单值(3000=固定)或区间(100-5000=随机)
+//                                 设置后走"逐局提交"：每局 startGame→等待→saveGame，总分累加；不设则维持分差单局提交
+//   FHXMH_DEFEND_MAX_SCORE         防御战单局分数上限，默认 0 不限；设值(如 2000000)防分差过大被判作弊（仅分差模式生效）
+//   FHXMH_DEFEND_WAIT              防御战开局→提交之间的模拟等待秒数，默认 30
+//   FHXMH_DEFEND_SITE/MALL/ACT     防御战站点参数，默认 eedwvo / xuex0m / o1hfi0aa（一般不会变）
+//   FHXMH_DEFEND_DEBUG=1           防御战独立调试开关，默认 0（独立于 FHXMH_DEBUG）
+//
+// 【积分小任务】
+//   FHXMH_POINTS_TASKS=1/0         积分小任务开关，默认 1 开启（北纬47°+1/天、连连看+5/周）
+//   FHXMH_POINTS_WAIT              积分任务上报前模拟浏览的等待秒数，默认 3
+//
+// 【连连看小游戏】（pmall 闯关领奖）
+//   FHXMH_LLK=1/0                  连连看闯关开关，默认 1 开启（独立于积分任务）
+//   FHXMH_LLK_LEVELS               每次最多闯几关，默认 5（从当前关+1 起，遇 gameOver/到达停止关数 提前停）
+//   FHXMH_LLK_STOP_LEVEL           到达该关数后不再闯关、只输出当前关数，默认 50（设 0 关闭此限制）
+//   FHXMH_LLK_WAIT                 每关开始→通关之间模拟游戏时长的等待秒数，默认 20（抓包真人玩一关约 163 秒，疑似服务端校验最短时长）
+//   FHXMH_LLK_COMPLETE_RETRY       通关上报遇「关卡记录异常」时的补时重试次数，默认 3（每次递增等待，补足游戏时长）
+//   FHXMH_LLK_CLAIM=1/0            是否领取通关/累计奖励，默认 1
+//   FHXMH_LLK_ORIGIN               游戏接口地址，默认 https://momclub.feihe.com/pmall
+//   FHXMH_LLK_UA                   游戏接口 User-Agent，默认对齐抓包的微信内 H5 完整 UA
+//   FHXMH_LLK_MEMBER_TYPE          referer 里的会员类型，默认 V1黄金会员（仅对齐抓包，不影响发分）
+//   FHXMH_LLK_COOKIE               基础 Cookie（sajssdk），默认 sajssdk_2015_cross_new_user=1
+//   FHXMH_LLK_SENSORS=1/0          是否按账号动态补 sensorsdata2015jssdkcross 埋点 Cookie，默认 1
+//   FHXMH_LLK_RETRY                「系统繁忙」重试次数，默认 2（设 0 关闭）
+//   FHXMH_LLK_DEBUG=1              调试：打印游戏登录实际 openid 与响应，排查 memberId 是否为 CRM 号
+//
 // 说明：闯关无法真实操作小游戏，脚本按目标分模拟对局并提交成绩（AES 加密与 H5 一致）；分数越高排名越靠前，但异常分值会被后台判定异常并封禁，建议小号先试
 const axios = require("axios");
 const dns = require("dns");
@@ -136,6 +173,53 @@ const POINTS_TASK_DEFS = [
     { id: 1139, name: "玩一玩连连看小游戏", credits: 5 },
 ];
 
+// ====================== 连连看游戏闯关（pmall 小游戏） ======================
+// 抓包确认：游戏用独立 JWT（openid=memberId 换），通关只需 complete?levelId=N，服务端不校验游戏过程
+const LLK_ON = !/^(0|false|off|no)$/i.test(String(process.env.FHXMH_LLK ?? process.env.FHXMH_LLK_GAME ?? "1").trim()); // 默认开启
+const LLK_MAX_LEVELS = Math.max(1, Number(process.env.FHXMH_LLK_LEVELS || 5) || 5); // 每次运行最多闯几关，默认 5
+const LLK_STOP_LEVEL = Math.max(0, Number(process.env.FHXMH_LLK_STOP_LEVEL ?? 50) || 0); // 到达该关数后不再闯关只报当前关，默认 50（0=不限）
+const LLK_WAIT = Math.max(0, Number(process.env.FHXMH_LLK_WAIT || 20) || 0); // 每关开始→通关之间的模拟等待秒数，默认 20（真机约 163s，太短会报「关卡记录异常」）
+const LLK_COMPLETE_RETRY = Math.max(0, Math.min(6, Number(process.env.FHXMH_LLK_COMPLETE_RETRY || 3) || 0)); // complete 遇「关卡记录异常」补时重试次数，默认 3
+const LLK_CLAIM = !/^(0|false|off|no)$/i.test(String(process.env.FHXMH_LLK_CLAIM ?? "1").trim()); // 是否领取关卡/累计奖励，默认 1
+const LLK_ORIGIN = (process.env.FHXMH_LLK_ORIGIN || "https://momclub.feihe.com/pmall").replace(/\/+$/, "");
+// 游戏接口走独立网关，请求头必须像微信内打开 H5，否则返回「系统繁忙」code=100000（网关风控）
+const LLK_UA = process.env.FHXMH_LLK_UA ||
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13) UnifiedPCWindowsWechat(0xf2542134) XWEB/26535 miniProgram/wxc83b55d61c7fc51d";
+const LLK_MEMBER_TYPE = process.env.FHXMH_LLK_MEMBER_TYPE || "V1黄金会员"; // referer 里的会员类型，仅用于对齐抓包
+const LLK_COOKIE_BASE = process.env.FHXMH_LLK_COOKIE ?? "sajssdk_2015_cross_new_user=1"; // 基础 Cookie（sajssdk），抓包里登录带两条 Cookie
+const LLK_SENSORS = !/^(0|false|off|no)$/i.test(String(process.env.FHXMH_LLK_SENSORS ?? "1").trim()); // 是否补神策埋点 Cookie（sensorsdata2015jssdkcross），默认 1
+const LLK_RETRY = Math.max(0, Math.min(3, Number(process.env.FHXMH_LLK_RETRY || 2) || 0)); // 「系统繁忙」重试次数，默认 2
+const LLK_DEBUG = !/^(0|false|off|no)$/i.test(String(process.env.FHXMH_LLK_DEBUG ?? "0").trim()); // 调试：打印游戏登录实际 openid/响应
+
+/** 按账号动态拼出神策埋点 Cookie（对齐真机抓包）。
+ *  真机登录带两条 Cookie：sajssdk + sensorsdata2015jssdkcross；脚本此前只有前者，疑似网关据此判为脚本。
+ *  关键字段 distinct_id / memberid / identity_login_id 都必须是该账号的 CRM 号（与 openid 一致）。 */
+function buildSensorsCookie(memberId, nickName) {
+    const deviceId = "1a26f5024d093b-03e5f1882ea284e-6e3a0628-2073600-1a26f5024d1139a"; // 抓包设备指纹，固定即可
+    const identities = Buffer.from(JSON.stringify({
+        $identity_cookie_id: deviceId,
+        $identity_login_id: memberId,
+    })).toString("base64");
+    const obj = {
+        distinct_id: memberId,
+        first_id: deviceId,
+        props: {
+            $latest_traffic_source_type: "直接流量",
+            $latest_search_keyword: "未取到值_直接打开",
+            $latest_referrer: "",
+            miniName: "飞鹤星妈会",
+            programLogin: "1",
+            miniopenid: null,
+            memberType: encodeURIComponent(LLK_MEMBER_TYPE),
+            memberid: memberId,
+            wxNickName: encodeURIComponent(String(nickName || "")),
+        },
+        identities,
+        history_login_id: { name: "$identity_login_id", value: memberId },
+    };
+    return "sensorsdata2015jssdkcross=" + encodeURIComponent(JSON.stringify(obj));
+}
+
 function parseAccountIndices(spec, total) {
     const raw = String(spec || "").trim();
     const all = Array.from({ length: total }, (_, i) => i + 1);
@@ -180,7 +264,6 @@ function accountFrame(index, total, title, source) {
     console.log("└" + "─".repeat(BOX_WIDTH) + "┘");
 }
 function hr() { console.log("\n" + "-".repeat(BOX_WIDTH)); }
-function toInt(value, fallback = 0) { const n = Number(value); return Number.isFinite(n) ? Math.trunc(n) : fallback; }
 function brief(value, limit = 90) { const text = String(value ?? "").replace(/\n/g, " "); return text.length <= limit ? text : text.slice(0, limit - 1) + "…"; }
 
 // ====================== DNS 诊断（容器解析不到 rrx 域名是常见故障） ======================
@@ -202,18 +285,6 @@ async function checkRrxDns() {
     }
     return bad;
 }
-async function captureLogs(fn) {
-    const lines = [];
-    const original = console.log;
-    console.log = (...args) => {
-        const line = args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" ");
-        original("   " + line);
-        lines.push(line);
-    };
-    try { await fn(); } finally { console.log = original; }
-    return lines;
-}
-
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 let userIdx = 1;
 
@@ -226,12 +297,6 @@ function short(value, max = 220) {
     if (value === undefined || value === null) return "";
     const text = typeof value === "string" ? value : JSON.stringify(value);
     return text.length > max ? `${text.slice(0, max)}...` : text;
-}
-
-function getByPath(obj, path) {
-    return String(path)
-        .split(".")
-        .reduce((cur, key) => (cur && cur[key] !== undefined ? cur[key] : undefined), obj);
 }
 
 function findFirst(obj, predicate, depth = 0) {
@@ -289,18 +354,23 @@ function readRange(rangeName, minName, maxName, defaultMin, defaultMax, limitMin
     return [low, high];
 }
 
-/** 取北京时间日期（避免青龙容器 UTC 时区把日期算错） */
-function cstDateString(date = new Date()) {
-    try {
-        const parts = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-        }).formatToParts(date);
-        const map = {};
-        for (const p of parts) if (p.type !== "literal") map[p.type] = p.value;
-        return `${map.year}-${map.month}-${map.day}`;
-    } catch (e) {
-        return new Date(date.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+/** 读"单值或区间"配置：10 → [10,10]；1-20 → [1,20]；空 → 默认。统一夹到 limit 范围 */
+function readOneOrRange(text, defaultLo, defaultHi, limitMin, limitMax) {
+    const raw = String(text ?? "").trim();
+    if (!raw) return [defaultLo, defaultHi];
+    const parsed = parseRangeText(raw);
+    let lo, hi;
+    if (parsed) { lo = parsed[0]; hi = parsed[1]; }
+    else {
+        const single = Number(raw);
+        if (!Number.isFinite(single)) return [defaultLo, defaultHi];
+        lo = hi = single;
     }
+    lo = Math.min(lo, hi);
+    hi = Math.max(lo, hi);
+    const low = Math.max(limitMin, Math.min(limitMax, lo));
+    const high = Math.max(low, Math.min(limitMax, hi));
+    return [low, high];
 }
 
 /** 取北京时间日期+时分（精确到分钟，如 2026-11-26 10:30） */
@@ -417,7 +487,6 @@ const GAME_ON = !["0", "false", "off", "no"].includes(
 );
 const GAME_DATE_SPEC = String(process.env.FHXMH_GAME_DATES ?? process.env.FHXMH_GAME_DATE ?? "").trim();
 const GAME_DATE_NOW = cstDateTimeString();
-const GAME_DATE_TODAY = GAME_DATE_NOW.slice(0, 10);
 const GAME_DATE_RULE = parseGameDateRule(GAME_DATE_SPEC, GAME_DATE_NOW);
 const GAME_DATE_MATCHED = !GAME_DATE_SPEC || GAME_DATE_RULE.matched;
 const GAME_ACTIVE = GAME_ON && GAME_DATE_RULE.ok && GAME_DATE_MATCHED;
@@ -454,6 +523,41 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const RRX_INFO = (process.env.FHXMH_RRX_INFO || "https://resinfo.rrx.cn").replace(/\/+$/, "");
 const RRX_ACT_BASE = (process.env.FHXMH_RRX_ACT_BASE || "https://resactiviy.rrx.cn").replace(/\/+$/, "");
 const RRX_GAME_BASE = `${RRX_ACT_BASE}/game/gameLevelView`;
+
+// ===== 鹤小飞防御战（rrx 记分制，独立于大闯关 gameLevelView）=====
+// 抓包确认：/game/GameView/ 系列接口，明文仅 5 字段 {score,currentTime,microTime,activityGuid,memberGuid}，AES key 与大闯关相同
+const DEFEND_ON = /^(1|true|yes|on)$/i.test(String(process.env.FHXMH_DEFEND ?? "0").trim()); // 默认关闭
+const DEFEND_SITE = process.env.FHXMH_DEFEND_SITE || "eedwvo";
+const DEFEND_MALL = process.env.FHXMH_DEFEND_MALL || "xuex0m";
+const DEFEND_ACT = process.env.FHXMH_DEFEND_ACT || "o1hfi0aa";
+const DEFEND_TYPE = "700";
+const DEFEND_GAME_BASE = `${RRX_ACT_BASE}/game/GameView`;
+const DEFEND_WAIT = Math.max(0, Number(process.env.FHXMH_DEFEND_WAIT || 30) || 0);
+const DEFEND_MAX_SCORE = Math.max(0, Number(process.env.FHXMH_DEFEND_MAX_SCORE || 0) || 0); // 单局提交上限，0=不限；设值防止分差过大触发风控（如 2000000）
+// 防御战局数：支持单个数字(如 10，固定)或区间(如 1-20，每局随机)，默认 1
+const [DEFEND_PLAYS_MIN, DEFEND_PLAYS_MAX] = readOneOrRange(process.env.FHXMH_DEFEND_PLAYS, 1, 1, 1, 20);
+// 防御战单局提交分数：支持单个数字(如 3000，固定)或区间(如 100-5000，每局随机)，默认 0=沿用按分差算法
+const [DEFEND_SCORE_MIN, DEFEND_SCORE_MAX] = readOneOrRange(process.env.FHXMH_DEFEND_SCORE, 0, 0, 0, Number.MAX_SAFE_INTEGER);
+const DEFEND_SCORE_FIXED = DEFEND_SCORE_MIN === DEFEND_SCORE_MAX && DEFEND_SCORE_MIN > 0;
+// —— 防御战独立配置（以下均不读大闯关的 FHXMH_RANK_* / FHXMH_GAME_DATES / FHXMH_DEBUG）——
+const DEFEND_RANK_SPEC = String(process.env.FHXMH_DEFEND_ACCOUNT ?? "").trim(); // 防御战独立冲榜账号名单，格式同 FHXMH_ACCOUNT；留空=所有账号冲榜
+const DEFEND_RANK_TARGET_SPEC = String(process.env.FHXMH_DEFEND_RANK_TARGET || "3-4").trim(); // 防御战独立目标名次，默认 3-4
+const DEFEND_RANK_RANGE_M = DEFEND_RANK_TARGET_SPEC.match(/^(\d+)\s*[-~～]\s*(\d+)$/);
+const DEFEND_RANK_TARGET_MIN = Math.max(1, Number(DEFEND_RANK_RANGE_M ? DEFEND_RANK_RANGE_M[1] : DEFEND_RANK_TARGET_SPEC) || 3);
+const DEFEND_RANK_TARGET = Math.max(DEFEND_RANK_TARGET_MIN, Number(DEFEND_RANK_RANGE_M ? DEFEND_RANK_RANGE_M[2] : DEFEND_RANK_TARGET_SPEC) || 4);
+const DEFEND_RANK_LABEL = DEFEND_RANK_TARGET_MIN === DEFEND_RANK_TARGET ? String(DEFEND_RANK_TARGET) : `${DEFEND_RANK_TARGET_MIN}-${DEFEND_RANK_TARGET}`;
+const DEFEND_RANK_BUFFER = Math.max(0, Number(process.env.FHXMH_DEFEND_RANK_BUFFER || 10) || 0); // 防御战独立余量分，默认 10
+const DEFEND_DEBUG = String(process.env.FHXMH_DEFEND_DEBUG ?? "0") === "1"; // 防御战独立调试开关
+const DEFEND_DATE_SPEC = String(process.env.FHXMH_DEFEND_DATES ?? "").trim(); // 防御战独立时间窗口，格式同 FHXMH_GAME_DATES；留空=不限制
+const DEFEND_DATE_NOW = cstDateTimeString();
+const DEFEND_DATE_RULE = parseGameDateRule(DEFEND_DATE_SPEC, DEFEND_DATE_NOW);
+const DEFEND_DATE_MATCHED = !DEFEND_DATE_SPEC || DEFEND_DATE_RULE.matched;
+const DEFEND_ACTIVE = DEFEND_DATE_RULE.ok && DEFEND_DATE_MATCHED; // 防御战时间窗是否命中（命中才提交，否则只查排名）
+const DEFEND_SKIP_REASON = !DEFEND_DATE_RULE.ok
+    ? `防御战日期配置无效（${DEFEND_DATE_RULE.error}）`
+    : DEFEND_DATE_SPEC && !DEFEND_DATE_MATCHED
+        ? `当前不在防御战时间窗口内（${DEFEND_DATE_SPEC}）`
+        : "";
 
 function aesZeroPad(text, keyText) {
     const key = Buffer.from(String(keyText), "utf8");
@@ -742,9 +846,206 @@ class FeiheMom {
         return { text: lines.join("；"), lines };
     }
 
-    /** rrx 侧鉴权：ca.rrx.cn 由服务端下发签名 SSO 跳转，跟随后即可拿到 JWT Cookie */
-    async rrxAuth() {
-        const url = `${RRX_CA}/v/${RRX_SITE}?token=${encodeURIComponent(this.token)}&v=1&mwa=1`;
+    /** 连连看小游戏（pmall）闯关。
+     *  抓包确认链路：
+     *   1) POST /v1/api/auth/login?openid=<memberId>&nickname=<昵称> → 游戏专属 JWT + userGameSave(currentLevel/gameOver)
+     *   2) 循环：POST /v1/api/game/level/startLevel?level=N → 等待模拟游戏 → POST /v1/api/game/level/complete?levelId=N
+     *      complete 只认 levelId，服务端自行推进 currentLevel，不校验真实游戏过程
+     *   3) POST /v1/api/game/level/claimRewards body=[3] 领通关奖励；GET /v1/api/game/level/prizePool?prizeType=2 领累计奖励
+     *  游戏接口用独立 JWT（Authorization），与星妈会 /capis 的 token 不同。 */
+    async playLLK(profile) {
+        if (!LLK_ON) return { text: "", lines: [] };
+        if (!profile.memberId) return { text: "连连看跳过（无 memberId）", lines: [] };
+        const lines = [];
+        const refQuery = `wxNickName=${encodeURIComponent(profile.name || "")}&crmId=${encodeURIComponent(profile.memberId)}&memberid=${encodeURIComponent(profile.memberId)}&programLogin=1&memberType=${encodeURIComponent(LLK_MEMBER_TYPE)}`;
+        const refUrl = `https://momclub.feihe.com/h5/game/?${refQuery}`;
+        const gameHeaders = (token, hasBody = false) => {
+            // 按真实抓包补齐浏览器特征头：缺 sec-fetch-* / accept-language 会被网关判为脚本 → code=100000 系统繁忙
+            const h = {
+                "User-Agent": LLK_UA,
+                accept: "*/*",
+                "accept-language": "zh-CN,zh;q=0.9",
+                "accept-encoding": "gzip, deflate, br",
+                origin: "https://momclub.feihe.com",
+                referer: refUrl,
+                "sec-fetch-site": "same-origin",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-dest": "empty",
+                priority: "u=1, i",
+            };
+            // 抓包对齐：login/startLevel/complete 是空 body 且无 content-type；只有 claimRewards 带 JSON body
+            if (hasBody) h["content-type"] = "application/json";
+            h.Authorization = token || ""; // 抓包里登录也带空的 authorization 头
+            // 真机登录带两条 Cookie：sajssdk + sensorsdata（按账号 memberId 动态拼），缺一可能被网关判为脚本 → 系统繁忙
+            const cookies = [];
+            if (LLK_COOKIE_BASE) cookies.push(LLK_COOKIE_BASE);
+            if (LLK_SENSORS && profile.memberId) cookies.push(buildSensorsCookie(profile.memberId, profile.name));
+            if (cookies.length) h.Cookie = cookies.join("; ");
+            return h;
+        };
+        const call = async (path, { method = "GET", params, data, token = "" } = {}) => {
+            const hasBody = data !== undefined; // 只有显式传 data（如 claimRewards 的 [1]/[3]）才算带 body
+            const opts = { method, url: `${LLK_ORIGIN}${path}`, headers: gameHeaders(token, hasBody), validateStatus: () => true, timeout: 25000 };
+            if (method === "GET") opts.params = params || {};
+            else {
+                if (params) opts.params = params;
+                if (hasBody) opts.data = data; // 空 body 的 POST 不设置 data，axios 就不会带 content-type / {}
+            }
+            const res = await request(opts);
+            let body = res.data;
+            if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { /* 非 JSON */ } }
+            return { status: res.status, body: body || {}, headers: res.headers || {} };
+        };
+
+        // 1) 游戏登录换 JWT（网关偶发「系统繁忙」code=100000，间隔重试）
+        if (LLK_DEBUG) {
+            console.log(`   🔍 [连连看调试] openid=${profile.memberId} nick=${profile.name}`);
+            console.log(`   🔍 [连连看调试] referer=${refUrl}`);
+            console.log(`   🔍 [连连看调试] UA=${LLK_UA.slice(0, 100)}...`);
+            const dbgCookie = gameHeaders("").Cookie || "(空)";
+            console.log(`   🔍 [连连看调试] Cookie(${dbgCookie.length}字符)=${dbgCookie.slice(0, 90)}...`);
+        }
+        let gameToken = "";
+        let save = {};
+        let gameOver = false;
+        let loginBody = null;
+        for (let attempt = 0; attempt <= LLK_RETRY; attempt++) {
+            try {
+                const login = await call("/v1/api/auth/login", {
+                    method: "POST",
+                    params: { openid: profile.memberId, nickname: profile.name || "暂无昵称" },
+                });
+                loginBody = login.body;
+                const d = login.body?.data || {};
+                if (login.body?.code === 10000 && d.accessToken) {
+                    gameToken = d.accessToken;
+                    save = d.userGameSave || {};
+                    gameOver = !!d.gameOver; // 抓包确认 gameOver 在 data 顶层，不在 userGameSave 内
+                    break;
+                }
+                const msg = String(login.body?.message || login.body?.msg || "");
+                const busy = String(login.body?.code) === "100000" || /繁忙|稍后|系统忙|频繁/.test(msg);
+                if (LLK_DEBUG) {
+                    const srv = login.headers?.server || login.headers?.Server || "";
+                    console.log(`   🔍 [连连看调试] 登录响应 attempt${attempt}: HTTP=${login.status} server=${srv || "(无)"} code=${login.body?.code} msg=${msg}`);
+                    console.log(`   🔍 [连连看调试] 完整响应=${JSON.stringify(login.body).slice(0, 500)}`);
+                }
+                if (busy && attempt < LLK_RETRY) {
+                    lines.push(`登录繁忙，${4 + attempt * 3}s 后重试(${attempt + 1}/${LLK_RETRY})`);
+                    await sleep((4 + attempt * 3) * 1000);
+                    continue;
+                }
+                lines.push(`登录失败（${short(login.body, 60)}）`);
+                return { text: lines.join("；"), lines };
+            } catch (e) {
+                if (attempt < LLK_RETRY) {
+                    lines.push(`登录异常，重试(${attempt + 1}/${LLK_RETRY})`);
+                    await sleep(3000);
+                    continue;
+                }
+                lines.push(`登录异常（${brief(e && e.message ? e.message : String(e))}）`);
+                return { text: lines.join("；"), lines };
+            }
+        }
+        if (!gameToken) return { text: lines.join("；") || `连连看登录失败（${short(loginBody, 80)}）`, lines };
+
+        const currentLevel = Number(save.currentLevel || 0);
+        // 先检测并实时打印当前关数（闯关前立即输出，不攒到结束才汇总）
+        console.log(`   🔎 [连连看] 检测到当前第 ${currentLevel} 关`);
+        let level = currentLevel + 1; // 下一关 = 当前关 + 1
+        const reachedStop = LLK_STOP_LEVEL > 0 && currentLevel >= LLK_STOP_LEVEL;
+        if (reachedStop) {
+            lines.push(`当前第 ${currentLevel} 关（已达 ${LLK_STOP_LEVEL} 关上限，不再闯关）`);
+        } else if (gameOver) {
+            lines.push("已全部通关");
+        } else {
+            let passed = 0;
+            const linesBefore = lines.length;
+            for (let i = 0; i < LLK_MAX_LEVELS; i++) {
+                // 到达停止关数：提前停，只报当前已到的关
+                if (LLK_STOP_LEVEL > 0 && level > LLK_STOP_LEVEL) {
+                    const msg = `推进至第 ${level - 1} 关（已达 ${LLK_STOP_LEVEL} 关上限，停止闯关）`;
+                    console.log(`   ⏹️ [连连看] ${msg}`);
+                    lines.push(msg);
+                    break;
+                }
+                try {
+                    console.log(`   ⏳ [连连看] 第 ${level} 关：开始${LLK_WAIT > 0 ? `（模拟游戏等待 ${LLK_WAIT}s）` : ""}`);
+                    const start = await call("/v1/api/game/level/startLevel", { method: "POST", params: { level }, token: gameToken });
+                    if (start.body?.code !== 10000) {
+                        const msg = `第 ${level} 关开始失败（${short(start.body, 60)}）`;
+                        console.log(`   ❌ [连连看] ${msg}`);
+                        lines.push(msg);
+                        break;
+                    }
+                    if (LLK_WAIT > 0) await sleep(LLK_WAIT * 1000);
+                    let done = await call("/v1/api/game/level/complete", { method: "POST", params: { levelId: level }, token: gameToken });
+                    // 「关卡记录异常」= 游戏时长不够（真机玩一关约163s，提交太快服务端不认）。补时后重试 complete。
+                    let compRetry = 0;
+                    while (done.body?.code !== 10000 && compRetry < LLK_COMPLETE_RETRY &&
+                           /关卡记录|记录异常|record/i.test(String(done.body?.message || done.body?.msg || ""))) {
+                        const extra = LLK_WAIT * (compRetry + 1);
+                        console.log(`   ⏳ [连连看] 第 ${level} 关：时长不足，补时 ${extra}s 重试（${compRetry + 1}/${LLK_COMPLETE_RETRY}）`);
+                        await sleep(extra * 1000);
+                        compRetry++;
+                        done = await call("/v1/api/game/level/complete", { method: "POST", params: { levelId: level }, token: gameToken });
+                    }
+                    if (done.body?.code !== 10000) {
+                        const msg = `第 ${level} 关通关上报失败（${short(done.body, 60)}）`;
+                        console.log(`   ❌ [连连看] ${msg}`);
+                        lines.push(msg);
+                        break;
+                    }
+                    const okMsg = `第 ${level} 关通关${compRetry ? `（补时 ${compRetry} 次）` : ""}`;
+                    console.log(`   ✅ [连连看] ${okMsg}`);
+                    passed++;
+                    const d = done.body?.data || {};
+                    if (d.gameOver) {
+                        console.log(`   🏁 [连连看] 已通关至第 ${level} 关（全部完成）`);
+                        lines.push(`已通关至第 ${level} 关（全部完成）`);
+                        break;
+                    }
+                    level = Number(d.currentLevel || level) + 1;
+                } catch (e) {
+                    const msg = `第 ${level} 关异常（${brief(e && e.message ? e.message : String(e))}）`;
+                    console.log(`   ❌ [连连看] ${msg}`);
+                    lines.push(msg);
+                    break;
+                }
+            }
+            if (lines.length === linesBefore) lines.push(`通关 ${passed} 关（第 ${level - 1} 关）`);
+        }
+
+        // 3) 领奖（可选，失败不影响闯关结果）
+        if (LLK_CLAIM) {
+            // 抓包确认 claimRewards 的三个奖励位：
+            //   [1]=每日登录奖励、[3]=通关奖励、[2]=累计5关抽奖（转盘，领到随机砖块/道具）
+            let rewardCount = 0;
+            let drewPrize = false;
+            for (const rewardId of [1, 3, 2]) {
+                try {
+                    const rewards = await call("/v1/api/game/level/claimRewards", { method: "POST", data: [rewardId], token: gameToken });
+                    // 只统计真正成功的奖励项（失败项带 success:false，如「今日领取次数已达上限」「已领过」）
+                    const okItems = (rewards.body?.data?.rewards || []).filter((r) => r && r.success !== false);
+                    rewardCount += okItems.length;
+                    if (rewardId === 2 && okItems.length) drewPrize = true;
+                } catch (e) { /* 领奖失败静默 */ }
+            }
+            if (rewardCount) lines.push(`领取奖励 ${rewardCount} 项`);
+            if (drewPrize) lines.push("已抽累计5关转盘");
+            // prizePool 是查询接口（非领取）：确认累计奖励是否已领，仅用于日志提示
+            try {
+                const pool = await call("/v1/api/game/level/prizePool", { params: { prizeType: 2 }, token: gameToken });
+                if (LLK_DEBUG) console.log(`   🔍 [连连看调试] prizePool: ${short(pool.body, 120)}`);
+            } catch (e) { /* 查询失败静默 */ }
+        }
+        return { text: lines.join("；"), lines };
+    }
+
+    /** rrx 侧鉴权：ca.rrx.cn 由服务端下发签名 SSO 跳转，跟随后即可拿到 JWT Cookie
+     *  site/mall 可选覆盖：防御战用 eedwvo/xuex0m，不传则走大闯关默认站点 */
+    async rrxAuth(site = RRX_SITE, mall = RRX_MALL) {
+        const url = `${RRX_CA}/v/${site}?token=${encodeURIComponent(this.token)}&v=1&mwa=1`;
         const res = await axios.get(url, {
             headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
             maxRedirects: 6,
@@ -772,7 +1073,7 @@ class FeiheMom {
             referer: `${RRX_CA}/`,
             "user-agent": UA,
         };
-        const info = await axios.get(`${RRX_INFO}/m/auth/checkIsLogin?${this.rrxQuery()}`, { headers, proxy: false, validateStatus: () => true, timeout: 25000 });
+        const info = await axios.get(`${RRX_INFO}/m/auth/checkIsLogin?${this.rrxQuery(site, mall)}`, { headers, proxy: false, validateStatus: () => true, timeout: 25000 });
         const data = info.data?.data || {};
         if (info.status !== 200 || info.data?.result !== 0 || !data.guid) {
             throw new Error(`rrx 登录态校验失败：${brief(info.data?.msg || info.data?.message || `HTTP ${info.status}`, 60)}`);
@@ -780,8 +1081,8 @@ class FeiheMom {
         return { jwt, headers, guid: String(data.guid), name: String(data.name || ""), openId: String(data.openId || "") };
     }
 
-    rrxQuery() {
-        return `channel=${RRX_CHANNEL}&mallGuid=${RRX_MALL}&wsiteGuid=${RRX_SITE}`;
+    rrxQuery(site = RRX_SITE, mall = RRX_MALL) {
+        return `channel=${RRX_CHANNEL}&mallGuid=${mall}&wsiteGuid=${site}`;
     }
 
     /** 从榜单条目里取总分，字段名做容错 */
@@ -795,9 +1096,16 @@ class FeiheMom {
     }
 
     /** 排行榜：myself.rankNum 即当前名次；上游偶发 503，重试 3 次
-     *  附带 targetScore = 第 RANK_LABEL 名区间的门槛（第 RANK_TARGET 名）总分，取不到则为 0 */
-    async getRankInfo(auth) {
-        const url = `${RRX_GAME_BASE}/getRankList?${this.rrxQuery()}&activityGuid=${RRX_ACT}&activityType=702`;
+     *  附带 targetScore = 第 RANK_LABEL 名区间的门槛（第 RANK_TARGET 名）总分，取不到则为 0
+     *  opts 可选覆盖防御战的 base/site/mall/act/type，不传则走大闯关默认 */
+    async getRankInfo(auth, opts = {}) {
+        const base = opts.base || RRX_GAME_BASE;
+        const act = opts.act || RRX_ACT;
+        const type = opts.type || "702";
+        const q = opts.site ? this.rrxQuery(opts.site, opts.mall) : this.rrxQuery();
+        const tag = opts.tag || "大闯关";
+        const targetRank = Math.max(1, Number(opts.targetRank || RANK_TARGET) || RANK_TARGET); // 门槛名次：防御战传自己的目标名次
+        const url = `${base}/getRankList?${q}&activityGuid=${act}&activityType=${type}`;
         for (let i = 0; i < 3; i++) {
             const res = await axios.get(url, { headers: auth.headers, proxy: false, validateStatus: () => true, timeout: 20000 });
             const body = res.data || {};
@@ -805,13 +1113,13 @@ class FeiheMom {
                 const d = body.data || {};
                 const me = d.myself || {};
                 const list = Array.isArray(d.list) ? d.list : [];
-                // 定位区间门槛名次（第 RANK_TARGET 名）那一行：优先按 rankNum 精确匹配，否则按数组下标兜底
+                // 定位区间门槛名次那一行：优先按 rankNum 精确匹配，否则按数组下标兜底
                 let targetScore = 0;
-                let targetRow = list.find(row => Number(row && (row.rankNum ?? row.rank ?? row.ranking)) === RANK_TARGET);
+                let targetRow = list.find(row => Number(row && (row.rankNum ?? row.rank ?? row.ranking)) === targetRank);
                 if (!targetRow) {
                     const sorted = list.slice().sort((a, b) =>
                         Number(a && (a.rankNum ?? a.rank ?? 9999)) - Number(b && (b.rankNum ?? b.rank ?? 9999)));
-                    targetRow = sorted[RANK_TARGET - 1];
+                    targetRow = sorted[targetRank - 1];
                 }
                 if (targetRow) targetScore = FeiheMom.scoreOfRow(targetRow);
                 return {
@@ -821,13 +1129,13 @@ class FeiheMom {
                     isCheat: String(me.isCheat || "0"),
                     total: list.length,
                     targetScore,
-                    targetRank: RANK_TARGET,
+                    targetRank,
                 };
             }
             if (i < 2) await sleep(3000);
         }
-        console.log("   ⚠️ [游戏] 排行榜查询失败，按未上榜处理");
-        return { rank: 0, totalScore: 0, playCount: 0, isCheat: "0", total: 0, targetScore: 0, targetRank: RANK_TARGET };
+        console.log(`   ⚠️ [${tag}] 排行榜查询失败，按未上榜处理`);
+        return { rank: 0, totalScore: 0, playCount: 0, isCheat: "0", total: 0, targetScore: 0, targetRank };
     }
 
     /** 冲榜模式：查排名 → 算与第 RANK_TARGET 名（区间门槛）的分差 → 只提交一局，使总分进入 RANK_LABEL 名区间
@@ -907,7 +1215,7 @@ class FeiheMom {
             if (maxRes.data?.result !== 0) throw new Error(`查询关卡失败：${brief(maxRes.data?.msg || `HTTP ${maxRes.status}`, 60)}`);
             const rank = await this.getRankInfo(auth);
             if (rank.rank > 0) {
-                console.log(`   🏅 [游戏] 当前排名第 ${rank.rank}${rank.totalScore ? `，总分 ${rank.totalScore}` : ""}，已玩 ${rank.playCount} 局`);
+                console.log(`   🏅 [大闯关] 当前排名第 ${rank.rank}${rank.totalScore ? `，总分 ${rank.totalScore}` : ""}，已玩 ${rank.playCount} 局`);
             }
 
             // ===== 冲榜模式：看排名 → 算落后分 → 只提交一局冲进 RANK_LABEL 名区间 =====
@@ -922,16 +1230,16 @@ class FeiheMom {
             const planPlays = GAME_PLAYS > 0
                 ? GAME_PLAYS
                 : GAME_PLAYS_MIN + Math.floor(Math.random() * (GAME_PLAYS_MAX - GAME_PLAYS_MIN + 1));
-            console.log(`   🎮 [游戏] 已进入闯关（rrx ${auth.guid.slice(0, 8)}…），从第 ${level} 关开始，本次计划 ${planPlays} 局`);
-            if (maxData.checkIntegralJoin) console.log("   ℹ️ [游戏] 接口标记需积分校验，按活动规则继续尝试");
-            console.log("   ⚠️ [游戏] 脚本为模拟对局提交成绩，活动规则写明异常账号会封禁，风险自担");
+            console.log(`   🎮 [大闯关] 已进入闯关（rrx ${auth.guid.slice(0, 8)}…），从第 ${level} 关开始，本次计划 ${planPlays} 局`);
+            if (maxData.checkIntegralJoin) console.log("   ℹ️ [大闯关] 接口标记需积分校验，按活动规则继续尝试");
+            console.log("   ⚠️ [大闯关] 脚本为模拟对局提交成绩，活动规则写明异常账号会封禁，风险自担");
 
             const parts = [];
             let passCount = 0, totalAfter = 0;
             for (let n = 1; n <= planPlays; n++) {
                 // rrx JWT 有效期很短，多局时定期刷新，避免后半程 401
                 if (n > 1 && (n - 1) % 4 === 0) {
-                    try { auth = await this.rrxAuth(); } catch (e) { console.log(`   ⚠️ [游戏] JWT 刷新失败（${brief(e.message, 40)}），继续用旧凭证`); }
+                    try { auth = await this.rrxAuth(); } catch (e) { console.log(`   ⚠️ [大闯关] JWT 刷新失败（${brief(e.message, 40)}），继续用旧凭证`); }
                 }
                 const one = await this.playOneGame(auth, level);
                 if (!one.ok) {
@@ -956,6 +1264,141 @@ class FeiheMom {
         }
     }
 
+    /** 鹤小飞防御战（rrx 记分制）：查排名 → 算落后分 → 开局 → AES 提交一局 → 复查名次
+     *  独立于大闯关，用 eedwvo/xuex0m/o1hfi0aa；明文 5 字段，AES key 与大闯关相同 */
+    async playDefend(rankPush = true) {
+        if (!DEFEND_ON) return { text: "", lines: [] };
+        try {
+            const auth = await this.rrxAuth(DEFEND_SITE, DEFEND_MALL);
+            const q = this.rrxQuery(DEFEND_SITE, DEFEND_MALL);
+            // 防御战用自己的目标名次取门槛分，独立于大闯关 RANK_TARGET
+            const rankOpts = { base: DEFEND_GAME_BASE, act: DEFEND_ACT, type: DEFEND_TYPE, site: DEFEND_SITE, mall: DEFEND_MALL, tag: "防御战", targetRank: DEFEND_RANK_TARGET };
+            const rank = await this.getRankInfo(auth, rankOpts);
+            if (rank.rank > 0) {
+                console.log(`   🏅 [防御战] 当前第 ${rank.rank} 名${rank.totalScore ? `，总分 ${rank.totalScore}` : ""}，已玩 ${rank.playCount} 局`);
+            }
+            // 已在目标名次区间：只报排名，不提交
+            if (rank.rank > 0 && rank.rank <= DEFEND_RANK_TARGET) {
+                return { ok: true, text: `已在 ${DEFEND_RANK_LABEL} 名区间（第 ${rank.rank} 名），无需提交` };
+            }
+            // 防御战独立时间窗：未命中只查排名、不提交（与大闯关 FHXMH_GAME_DATES 无关）
+            if (!DEFEND_ACTIVE) {
+                return { ok: true, text: `${DEFEND_SKIP_REASON}；仅检测排名：${rank.rank > 0 ? `第 ${rank.rank} 名，总分 ${rank.totalScore}` : "当前未上榜"}` };
+            }
+            // 非冲榜账号：只查排名
+            if (!rankPush) {
+                return { ok: true, text: rank.rank > 0 ? `仅检测排名：第 ${rank.rank} 名，总分 ${rank.totalScore}` : "仅检测排名：当前未上榜" };
+            }
+            // 门槛分（第 DEFEND_RANK_TARGET 名总分）——仅分差模式需要
+            const topScore = Number(rank.targetScore || 0);
+            const gap = Math.max(0, topScore - Number(rank.totalScore || 0));
+            const useScoreVar = DEFEND_SCORE_MAX > 0; // 设置了单局分数变量 → 走"按局数逐局提交"模式
+
+            // 分差模式必须读到门槛分；分数变量模式不依赖门槛分
+            if (!useScoreVar && !topScore) {
+                return { ok: false, text: `未能读取第 ${DEFEND_RANK_LABEL} 名分数（榜单可能不足 ${DEFEND_RANK_TARGET} 人），本次不提交` };
+            }
+
+            // 本次提交局数：单值固定 / 区间随机（上限 20）
+            const plays = DEFEND_PLAYS_MIN === DEFEND_PLAYS_MAX
+                ? DEFEND_PLAYS_MIN
+                : DEFEND_PLAYS_MIN + Math.floor(Math.random() * (DEFEND_PLAYS_MAX - DEFEND_PLAYS_MIN + 1));
+
+            if (useScoreVar) {
+                console.log(`   🎯 [防御战] 按局数提交模式：本次 ${plays} 局，单局分数 ${DEFEND_SCORE_FIXED ? DEFEND_SCORE_MIN : `${DEFEND_SCORE_MIN}~${DEFEND_SCORE_MAX} 随机`}`);
+            } else {
+                console.log(`   🎯 [防御战] 目标 ${DEFEND_RANK_LABEL} 名（第 ${DEFEND_RANK_TARGET} 名 ${topScore} 分），当前 ${rank.totalScore} 分，落后 ${gap} 分`);
+                console.log(`   🎯 [防御战] 本次提交 ${plays} 局，每局按分差 ${Math.max(1, gap + DEFEND_RANK_BUFFER)}${DEFEND_MAX_SCORE > 0 && gap + DEFEND_RANK_BUFFER > DEFEND_MAX_SCORE ? `（截断至 ${DEFEND_MAX_SCORE}）` : ""} 分`);
+            }
+            console.log("   ⚠️ [防御战] 脚本为模拟提交，异常分值可能被判作弊封禁，建议先用小号试");
+
+            // 逐局提交：每局 开局 → 等待 → AES 加密 → saveGame
+            const scores = [];
+            let lastAfterScore = Number(rank.totalScore || 0);
+            let lastNewRank = 0;
+            for (let round = 1; round <= plays; round++) {
+                // 本局分数：分数变量模式按区间随机/固定；分差模式按 forceScore（可截断）
+                let score;
+                if (useScoreVar) {
+                    score = DEFEND_SCORE_FIXED
+                        ? DEFEND_SCORE_MIN
+                        : DEFEND_SCORE_MIN + Math.floor(Math.random() * (DEFEND_SCORE_MAX - DEFEND_SCORE_MIN + 1));
+                } else {
+                    score = Math.max(1, gap + DEFEND_RANK_BUFFER);
+                    if (DEFEND_MAX_SCORE > 0 && score > DEFEND_MAX_SCORE) score = DEFEND_MAX_SCORE;
+                }
+                console.log(`   🎯 [防御战] 第 ${round}/${plays} 局，提交 ${score} 分`);
+
+                // 开局
+                const start = await axios.post(
+                    `${DEFEND_GAME_BASE}/startGame?${q}&activityGuid=${DEFEND_ACT}`,
+                    new URLSearchParams({ activityGuid: DEFEND_ACT, fmid: "", isShowHelpDialog: "0" }).toString(),
+                    { headers: { ...auth.headers, "content-type": "application/x-www-form-urlencoded" }, proxy: false, validateStatus: () => true, timeout: 25000 }
+                );
+                const sd = start.data?.data || {};
+                if (start.data?.result !== 0 || !sd.gameStartToken) {
+                    return { ok: false, text: `第 ${round} 局开局失败（${brief(start.data?.msg || `HTTP ${start.status}`, 60)}）` };
+                }
+                if (DEFEND_WAIT > 0) {
+                    console.log(`   ⏳ [防御战] 第 ${round} 局模拟游戏中，等待 ${DEFEND_WAIT}s 后提交`);
+                    await sleep(DEFEND_WAIT * 1000);
+                }
+                // AES 加密明文（抓包确认仅 5 字段）
+                const now = Date.now();
+                const plain = JSON.stringify({
+                    score,
+                    currentTime: DEFEND_WAIT * 1000 + 1200,
+                    microTime: now,
+                    activityGuid: DEFEND_ACT,
+                    memberGuid: auth.guid,
+                });
+                const cipher = aesZeroPad(plain, RRX_PCS);
+                const submitToken = now.toString(36) + "_" + randomGuid(16);
+                const body = new URLSearchParams({
+                    activityGuid: DEFEND_ACT,
+                    fmid: "",
+                    currentScore: cipher,
+                    currentTime: String(DEFEND_WAIT * 1000 + 1200),
+                    gameMemo: "",
+                    gameStartToken: sd.gameStartToken,
+                    gameSubmitToken: submitToken,
+                    _t: String(now),
+                }).toString();
+                const save = await axios.post(`${DEFEND_GAME_BASE}/saveGame?${q}&activityGuid=${DEFEND_ACT}`, body, {
+                    headers: { ...auth.headers, "content-type": "application/x-www-form-urlencoded" },
+                    proxy: false, validateStatus: () => true, timeout: 25000,
+                });
+                const res = save.data || {};
+                if (DEFEND_DEBUG) console.log(`   🔍 [防御战] 第 ${round} 局 saveGame 原始返回：${brief(JSON.stringify(res), 220)}`);
+                if (res.result !== 0) {
+                    return { ok: false, text: `第 ${round} 局提交失败（${brief(res.msg || res.message || `HTTP ${save.status}`, 60)}）` };
+                }
+                const d = res.data || {};
+                lastAfterScore = Number(d.myRecord?.totalScore || lastAfterScore + score);
+                lastNewRank = Number(d.ranking || 0);
+                scores.push(score);
+                console.log(`   ✅ [防御战] 第 ${round}/${plays} 局提交 ${score} 分成功，总分 ${lastAfterScore}`);
+                if (plays > 1) await sleep(1500); // 局间缓冲，降低风控概率
+            }
+
+            const totalSubmitted = scores.reduce((a, b) => a + b, 0);
+            // 复查名次
+            let after = null;
+            try { after = await this.getRankInfo(auth, rankOpts); } catch (e) { /* 复查失败不影响提交 */ }
+            const finalRank = after && after.rank > 0 ? after.rank : lastNewRank;
+            const reached = finalRank > 0 && finalRank <= DEFEND_RANK_TARGET;
+            const rankText = finalRank > 0 ? `第 ${finalRank} 名` : "未上榜";
+            console.log(`   ✅ [防御战] 共提交 ${plays} 局 / ${totalSubmitted} 分，总分 ${lastAfterScore}，当前 ${rankText}${reached ? ` ✅进入 ${DEFEND_RANK_LABEL} 名` : ""}`);
+            return {
+                ok: true,
+                text: `提交 ${plays} 局/${totalSubmitted} 分，总分 ${lastAfterScore}，${rankText}${reached ? ` ✅进入 ${DEFEND_RANK_LABEL} 名` : ` ⚠️未进入 ${DEFEND_RANK_LABEL} 名`}`,
+            };
+        } catch (e) {
+            const msg = e && e.message ? e.message : String(e);
+            return { ok: false, text: `防御战失败（${brief(msg, 80)}）${dnsHint(msg)}` };
+        }
+    }
+
     async playOneGame(auth, level, forceScore = 0) {
         const q = this.rrxQuery();
         const start = await axios.post(
@@ -977,9 +1420,9 @@ class FeiheMom {
                 ? Math.max(GAME_SCORE, floor)
                 : floor + Math.floor(Math.random() * (ceil - floor + 1));
         const totalBefore = Number(sd.myRecord?.totalScore || 0);
-        console.log(`   🎮 [游戏] 第 ${level} 关开局，目标 ${need} 分，本局提交 ${target}，累计 ${totalBefore}`);
+        console.log(`   🎮 [大闯关] 第 ${level} 关开局，目标 ${need} 分，本局提交 ${target}，累计 ${totalBefore}`);
         const waitSec = GAME_WAIT_MIN + Math.floor(Math.random() * (GAME_WAIT_MAX - GAME_WAIT_MIN + 1));
-        console.log(`   ⏳ [游戏] 模拟对局中，本局随机等待 ${waitSec}s 后提交`);
+        console.log(`   ⏳ [大闯关] 模拟对局中，本局随机等待 ${waitSec}s 后提交`);
         await sleep(waitSec * 1000);
         const now = Date.now();
         const isPass = target >= need ? 1 : 0;
@@ -1014,7 +1457,7 @@ class FeiheMom {
             proxy: false, validateStatus: () => true, timeout: 25000,
         });
         const res = save.data || {};
-        if (GAME_DEBUG) console.log(`   🔍 [游戏] saveGame 原始返回：${brief(JSON.stringify(res), 220)}`);
+        if (GAME_DEBUG) console.log(`   🔍 [大闯关] saveGame 原始返回：${brief(JSON.stringify(res), 220)}`);
         if (res.result !== 0) return { ok: false, error: brief(res.msg || res.message || `HTTP ${save.status}`, 60) };
         const d = res.data || {};
         const pass = String(d.status || "").includes("Pass") || Number(d.isPass) === 1 || Number(d.currentGrade) > 0;
@@ -1072,11 +1515,11 @@ async function getCode(server, ref) {
     }
 }
 
-async function runAccount(entry, index, rankPush = false, rankOnly = false) {
+async function runAccount(entry, index, rankPush = false, rankOnly = false, defendPush = false) {
     const runner = new FeiheMom(entry);
     const result = {
         index, ref: runner.ref, note: runner.note,
-        name: "", scoreBefore: null, scoreAfter: null, signText: "", gameText: "", pointsText: "", gameOk: true, partial: false, ok: true, error: "",
+        name: "", scoreBefore: null, scoreAfter: null, signText: "", gameText: "", pointsText: "", llkText: "", defendText: "", gameOk: true, partial: false, ok: true, error: "",
     };
     let usedCache = !!(readTokenCache()[runner.key] || {}).accessToken;
 
@@ -1114,17 +1557,28 @@ async function runAccount(entry, index, rankPush = false, rankOnly = false) {
             result.pointsText = pointsInfo.text || "";
             if (result.pointsText) console.log(`   🎁 [积分任务] ${result.pointsText}`);
 
+            // 顺序：鹤小飞超级大闯关 → 鹤小飞防御战 → 连连看（pmall 小游戏）
             const game = await runner.playGame({ name: profile.name, memberId: profile.memberId, score: signInfo.scoreAfter }, rankPush, rankOnly);
             result.gameText = game.skipped && /当前无游戏任务/.test(game.text || "") ? "" : (game.text || "");
             result.gameOk = game.ok !== false;
             if (result.gameText) {
                 const icon = game.skipped && !GAME_ACTIVE ? "🏅" : game.skipped ? "ℹ️" : result.gameOk ? "✅" : "❌";
-                console.log(`   ${icon} [游戏] ${result.gameText}`);
+                console.log(`   ${icon} [大闯关] ${result.gameText}`);
             }
             if (game.ok !== false) {
                 const after = await runner.profile();
                 if (after.score !== null) result.scoreAfter = after.score;
             }
+
+            // 鹤小飞防御战（独立开关，独立于签到/游戏结果；失败不影响账号成功）
+            const defend = await runner.playDefend(defendPush);
+            result.defendText = defend.text || "";
+            if (result.defendText) console.log(`   🛡️ [防御战] ${result.defendText}`);
+
+            // 连连看小游戏闯关（pmall 小游戏，排在大闯关/防御战之后；失败不影响账号成功）
+            const llkInfo = await runner.playLLK(profile);
+            result.llkText = llkInfo.text || "";
+            if (result.llkText) console.log(`   🕹️ [连连看] ${result.llkText}`);
 
             // 账号成功只看签到：游戏失败记为“部分完成”，不把整号判死
             result.ok = signInfo.ok;
@@ -1219,6 +1673,17 @@ function deltaText(before, after) {
         console.log(`   ⚠️ [冲榜] 以下序号无效已忽略：${rankSelection.invalid.join("、")}`);
     }
 
+    // 解析“防御战冲榜账号”：独立于大闯关的 FHXMH_RANK_ACCOUNT
+    // 留空=所有账号都冲榜；指定序号=只有这些账号冲榜，其余仅查排名
+    const defendRankSelection = parseAccountIndices(DEFEND_RANK_SPEC, SERVERS.length);
+    const defendRankSet = new Set(DEFEND_RANK_SPEC ? defendRankSelection.indices : SERVERS.map((_, i) => i + 1));
+    if (DEFEND_RANK_SPEC && defendRankSet.size === 0) {
+        console.log(`   ⚠️ [防御战] FHXMH_DEFEND_ACCOUNT=${DEFEND_RANK_SPEC} 未匹配到有效账号，本次无账号冲防御战榜`);
+    }
+    if (defendRankSelection.invalid.length && DEFEND_RANK_SPEC) {
+        console.log(`   ⚠️ [防御战] 以下序号无效已忽略：${defendRankSelection.invalid.join("、")}`);
+    }
+
     boxTop("🍼 飞鹤星妈会 每日任务");
     boxLine("🕒 启动时间", new Date().toLocaleString("zh-CN"));
     boxLine("🔢 账号总数", `${SERVERS.length} 个`);
@@ -1240,6 +1705,13 @@ function deltaText(before, after) {
         ? `第 ${[...rankSet].join("、")} 个 → 冲 ${RANK_LABEL} 名（分差+${RANK_BUFFER}，1 局）；其余 ${SERVERS.length - rankSet.size} 个仅看排名`
         : "未指定（全部照常闯关）");
     boxLine("🎁 积分任务", POINTS_TASKS_ON ? `北纬47°/连连看（等待 ${POINTS_TASKS_WAIT}s）` : "未开启");
+    boxLine("🕹️ 连连看闯关", LLK_ON ? `最多 ${LLK_MAX_LEVELS} 关（间隔 ${LLK_WAIT}s${LLK_CLAIM ? "，领奖" : ""}）` : "未开启");
+    boxLine("🛡️ 防御战", DEFEND_ON
+        ? `冲 ${DEFEND_RANK_LABEL} 名（${DEFEND_PLAYS_MIN === DEFEND_PLAYS_MAX ? `固定 ${DEFEND_PLAYS_MIN} 局` : `${DEFEND_PLAYS_MIN}~${DEFEND_PLAYS_MAX} 局随机`}，${DEFEND_SCORE_MAX > 0 ? (DEFEND_SCORE_FIXED ? `每局固定 ${DEFEND_SCORE_MIN} 分` : `每局 ${DEFEND_SCORE_MIN}~${DEFEND_SCORE_MAX} 分`) : `按分差+${DEFEND_RANK_BUFFER}`}，等待 ${DEFEND_WAIT}s，窗口 ${DEFEND_DATE_SPEC || "不限制"}）`
+        : "未开启（FHXMH_DEFEND=1 开启）");
+    if (DEFEND_ON) boxLine("   防御战账号", DEFEND_RANK_SPEC
+        ? `第 ${[...defendRankSet].join("、")} 个冲榜；其余仅查排名`
+        : `全部 ${SERVERS.length} 个冲榜`);
     boxLine("🎮 局数", !GAME_ACTIVE ? "未开启"
         : rankMode ? "冲榜 1 局/账号；其余不闯关"
             : (GAME_PLAYS > 0 ? `固定 ${GAME_PLAYS} 局/账号` : `${GAME_PLAYS_MIN}~${GAME_PLAYS_MAX} 局随机/账号`));
@@ -1262,10 +1734,12 @@ function deltaText(before, after) {
         const isRank = rankSet.has(idx);
         // 只有配置了冲榜账号时，其余账号才降级为“只看排名”；未配置则全部照常闯关
         const rankOnly = RANK_SPEC !== "" && !isRank;
-        const roleTag = isRank ? ` [冲榜·冲${RANK_LABEL}名]` : rankOnly ? " [仅看排名]" : "";
-        const label = `标识 ${entry.ref || "-"}` + (entry.note ? `（${entry.note}）` : "") + roleTag;
+        const isDefendRank = defendRankSet.has(idx);
+        const roleTag = isRank ? ` [大闯关冲${RANK_LABEL}名]` : rankOnly ? " [大闯关仅看排名]" : "";
+        const defendTag = DEFEND_ON ? (isDefendRank ? ` [防御战冲${DEFEND_RANK_LABEL}名]` : " [防御战仅看排名]") : "";
+        const label = `标识 ${entry.ref || "-"}` + (entry.note ? `（${entry.note}）` : "") + roleTag + defendTag;
         accountFrame(idx, SERVERS.length, label, SERVERS[idx - 1]);
-        const res = await runAccount(SERVERS[idx - 1], idx, isRank, rankOnly);
+        const res = await runAccount(SERVERS[idx - 1], idx, isRank, rankOnly, isDefendRank);
         results.push(res);
         console.log(res.ok ? "   ✅ [完成] 该账号任务执行完成" : "   ❌ [完成] 该账号存在失败项");
         hr();
@@ -1284,7 +1758,9 @@ function deltaText(before, after) {
         console.log(`   💰 [积分] ${scoreLine}`);
         console.log(`   📅 [签到] ${r.signText || (r.ok ? "已完成" : "未完成")}`);
         if (r.pointsText) console.log(`   🎁 [积分任务] ${r.pointsText}`);
-        if (r.gameText) console.log(`   🎮 [游戏] ${r.gameText}`);
+        if (r.gameText) console.log(`   🎮 [大闯关] ${r.gameText}`);
+        if (r.defendText) console.log(`   🛡️ [防御战] ${r.defendText}`);
+        if (r.llkText) console.log(`   🕹️ [连连看] ${r.llkText}`);
         if (!r.ok) console.log(`   ⚠️ [失败] ${brief(r.error)}`);
         else if (r.partial) console.log("   ℹ️ [备注] 签到已成功，闯关未完成（不影响本账号成功）");
     }
@@ -1302,7 +1778,7 @@ function deltaText(before, after) {
     boxBottom();
 
     const content = results.map(r => `${r.ok ? "✅" : "❌"} 账号${r.index} ${r.ref || "-"}` + (r.note ? `（${r.note}）` : "") +
-        `\n会员：${r.name || "未知"}\n积分：${deltaText(r.scoreBefore, r.scoreAfter) || (r.scoreAfter ?? r.scoreBefore ?? "未知")}\n签到：${r.signText || (r.ok ? "已完成" : "未完成")}${r.pointsText ? `\n积分任务：${brief(r.pointsText, 120)}` : ""}${r.gameText ? `\n游戏：${brief(r.gameText, 120)}` : ""}${r.partial ? "\n备注：签到成功，闯关未完成" : ""}` +
+        `\n会员：${r.name || "未知"}\n积分：${deltaText(r.scoreBefore, r.scoreAfter) || (r.scoreAfter ?? r.scoreBefore ?? "未知")}\n签到：${r.signText || (r.ok ? "已完成" : "未完成")}${r.pointsText ? `\n积分任务：${brief(r.pointsText, 120)}` : ""}${r.gameText ? `\n大闯关：${brief(r.gameText, 120)}` : ""}${r.defendText ? `\n防御战：${brief(r.defendText, 120)}` : ""}${r.llkText ? `\n连连看：${brief(r.llkText, 120)}` : ""}${r.partial ? "\n备注：签到成功，闯关未完成" : ""}` +
         (r.ok ? "" : `\n失败：${r.error}`)).join("\n\n");
 
     if (NOTIFY_ON) {
