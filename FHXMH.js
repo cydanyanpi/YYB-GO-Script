@@ -1,5 +1,6 @@
 // name: 飞鹤星妈会
-// 版本: v1.3.1（2026-12-13）
+// 版本: v1.3.2（2026-12-14）
+// v1.3.2：FHXMH_DEFEND_WAIT 支持单值(30固定)/区间(20-40每局随机)，加密 currentTime 用本局实际等待值
 // v1.3.1：防御战新增两个变量——FHXMH_DEFEND_PLAYS（局数，10固定 / 1-20随机）、
 //         FHXMH_DEFEND_SCORE（单局分数，3000固定 / 100-5000随机）；设置为逐局提交模式，不设沿用分差冲榜
 // 功能：多账号签到 + 积分小任务（北纬47°+1/天、连连看+5/周）+ 大闯关冲榜（争3-4名）
@@ -50,7 +51,7 @@
 //   FHXMH_DEFEND_SCORE             防御战单局分数，默认 0=按分差；单值(3000=固定)或区间(100-5000=随机)
 //                                 设置后走"逐局提交"：每局 startGame→等待→saveGame，总分累加；不设则维持分差单局提交
 //   FHXMH_DEFEND_MAX_SCORE         防御战单局分数上限，默认 0 不限；设值(如 2000000)防分差过大被判作弊（仅分差模式生效）
-//   FHXMH_DEFEND_WAIT              防御战开局→提交之间的模拟等待秒数，默认 30
+//   FHXMH_DEFEND_WAIT              防御战开局→提交之间的模拟等待秒数，默认 30；单值(30=固定)或区间(20-40=每局随机)，上限 300
 //   FHXMH_DEFEND_SITE/MALL/ACT     防御战站点参数，默认 eedwvo / xuex0m / o1hfi0aa（一般不会变）
 //   FHXMH_DEFEND_DEBUG=1           防御战独立调试开关，默认 0（独立于 FHXMH_DEBUG）
 //
@@ -532,7 +533,9 @@ const DEFEND_MALL = process.env.FHXMH_DEFEND_MALL || "xuex0m";
 const DEFEND_ACT = process.env.FHXMH_DEFEND_ACT || "o1hfi0aa";
 const DEFEND_TYPE = "700";
 const DEFEND_GAME_BASE = `${RRX_ACT_BASE}/game/GameView`;
-const DEFEND_WAIT = Math.max(0, Number(process.env.FHXMH_DEFEND_WAIT || 30) || 0);
+// 防御战开局→提交模拟等待秒数：支持单值(30=固定)或区间(20-40=每局随机)，默认 30，上限 300
+const [DEFEND_WAIT_MIN, DEFEND_WAIT_MAX] = readOneOrRange(process.env.FHXMH_DEFEND_WAIT, 30, 30, 0, 300);
+const DEFEND_WAIT_FIXED = DEFEND_WAIT_MIN === DEFEND_WAIT_MAX;
 const DEFEND_MAX_SCORE = Math.max(0, Number(process.env.FHXMH_DEFEND_MAX_SCORE || 0) || 0); // 单局提交上限，0=不限；设值防止分差过大触发风控（如 2000000）
 // 防御战局数：支持单个数字(如 10，固定)或区间(如 1-20，每局随机)，默认 1
 const [DEFEND_PLAYS_MIN, DEFEND_PLAYS_MAX] = readOneOrRange(process.env.FHXMH_DEFEND_PLAYS, 1, 1, 1, 20);
@@ -1339,15 +1342,20 @@ class FeiheMom {
                 if (start.data?.result !== 0 || !sd.gameStartToken) {
                     return { ok: false, text: `第 ${round} 局开局失败（${brief(start.data?.msg || `HTTP ${start.status}`, 60)}）` };
                 }
-                if (DEFEND_WAIT > 0) {
-                    console.log(`   ⏳ [防御战] 第 ${round} 局模拟游戏中，等待 ${DEFEND_WAIT}s 后提交`);
-                    await sleep(DEFEND_WAIT * 1000);
+                // 本局模拟等待秒数：单值固定 / 区间随机
+                const waitSec = DEFEND_WAIT_FIXED
+                    ? DEFEND_WAIT_MIN
+                    : DEFEND_WAIT_MIN + Math.floor(Math.random() * (DEFEND_WAIT_MAX - DEFEND_WAIT_MIN + 1));
+                if (waitSec > 0) {
+                    console.log(`   ⏳ [防御战] 第 ${round} 局模拟游戏中，等待 ${waitSec}s 后提交`);
+                    await sleep(waitSec * 1000);
                 }
                 // AES 加密明文（抓包确认仅 5 字段）
                 const now = Date.now();
+                const curMs = waitSec * 1000 + 1200;
                 const plain = JSON.stringify({
                     score,
-                    currentTime: DEFEND_WAIT * 1000 + 1200,
+                    currentTime: curMs,
                     microTime: now,
                     activityGuid: DEFEND_ACT,
                     memberGuid: auth.guid,
@@ -1358,7 +1366,7 @@ class FeiheMom {
                     activityGuid: DEFEND_ACT,
                     fmid: "",
                     currentScore: cipher,
-                    currentTime: String(DEFEND_WAIT * 1000 + 1200),
+                    currentTime: String(curMs),
                     gameMemo: "",
                     gameStartToken: sd.gameStartToken,
                     gameSubmitToken: submitToken,
@@ -1707,7 +1715,7 @@ function deltaText(before, after) {
     boxLine("🎁 积分任务", POINTS_TASKS_ON ? `北纬47°/连连看（等待 ${POINTS_TASKS_WAIT}s）` : "未开启");
     boxLine("🕹️ 连连看闯关", LLK_ON ? `最多 ${LLK_MAX_LEVELS} 关（间隔 ${LLK_WAIT}s${LLK_CLAIM ? "，领奖" : ""}）` : "未开启");
     boxLine("🛡️ 防御战", DEFEND_ON
-        ? `冲 ${DEFEND_RANK_LABEL} 名（${DEFEND_PLAYS_MIN === DEFEND_PLAYS_MAX ? `固定 ${DEFEND_PLAYS_MIN} 局` : `${DEFEND_PLAYS_MIN}~${DEFEND_PLAYS_MAX} 局随机`}，${DEFEND_SCORE_MAX > 0 ? (DEFEND_SCORE_FIXED ? `每局固定 ${DEFEND_SCORE_MIN} 分` : `每局 ${DEFEND_SCORE_MIN}~${DEFEND_SCORE_MAX} 分`) : `按分差+${DEFEND_RANK_BUFFER}`}，等待 ${DEFEND_WAIT}s，窗口 ${DEFEND_DATE_SPEC || "不限制"}）`
+        ? `冲 ${DEFEND_RANK_LABEL} 名（${DEFEND_PLAYS_MIN === DEFEND_PLAYS_MAX ? `固定 ${DEFEND_PLAYS_MIN} 局` : `${DEFEND_PLAYS_MIN}~${DEFEND_PLAYS_MAX} 局随机`}，${DEFEND_SCORE_MAX > 0 ? (DEFEND_SCORE_FIXED ? `每局固定 ${DEFEND_SCORE_MIN} 分` : `每局 ${DEFEND_SCORE_MIN}~${DEFEND_SCORE_MAX} 分`) : `按分差+${DEFEND_RANK_BUFFER}`}，等待 ${DEFEND_WAIT_FIXED ? `${DEFEND_WAIT_MIN}s` : `${DEFEND_WAIT_MIN}~${DEFEND_WAIT_MAX}s`}，窗口 ${DEFEND_DATE_SPEC || "不限制"}）`
         : "未开启（FHXMH_DEFEND=1 开启）");
     if (DEFEND_ON) boxLine("   防御战账号", DEFEND_RANK_SPEC
         ? `第 ${[...defendRankSet].join("、")} 个冲榜；其余仅查排名`
