@@ -14,8 +14,8 @@ cron: 18 8 * * *
 通知：使用青龙内置 notify.py；通知失败不影响签到任务结果。
 缓存：脚本目录 token_caches/hrt_token_cache.json，按 地址|标识 隔离，不设固定过期；
       执行中若检测到登录态失效，自动清缓存 → 通过 YYB-Go-Enhanced 重新登录 → 重跑一次（attempt 上限 2）。
-      旧版 /ql/data/config/hrt_tokens.json 只读兼容，首次运行会自动沿用其中的 token。
-功能：自动登录、查询签到状态、签到领积分，并通知签到前积分、本次增加积分、签到后积分。
+功能：自动登录、查询签到状态、签到领积分，并通知签到前积分、本次增加积分、签到后积分、
+冻结积分、即将过期积分及过期时间。
 
 作者：lcmovie https://github.com/lcmovie
 """
@@ -74,7 +74,6 @@ UA = (
 HERE = Path(__file__).resolve().parent
 CACHE_DIR = HERE / "token_caches"
 CACHE_FILE = Path(os.getenv("HRT_CACHE_FILE", str(CACHE_DIR / "hrt_token_cache.json")))
-LEGACY_CACHE = Path("/ql/data/config/hrt_tokens.json")
 
 # 登录态失效关键词（命中则清缓存重登）
 AUTH_HINTS = (
@@ -208,17 +207,6 @@ def parse_accounts() -> List[Account]:
 def load_cache() -> Dict[str, Any]:
     try:
         data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def read_legacy_cache() -> Dict[str, Any]:
-    """旧版缓存只读兼容（/ql/data/config/hrt_tokens.json，按 ref 索引）。"""
-    try:
-        if not LEGACY_CACHE.exists():
-            return {}
-        data = json.loads(LEGACY_CACHE.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -427,15 +415,38 @@ class HRT:
             raise RuntimeError("业务登录校验失败")
         return token, "YYB登录"
 
-    def points(self) -> int:
+    def points_detail(self) -> Dict[str, int]:
+        """积分汇总：可用 available、冻结 holdPoints、总积分 points。"""
         data = self.h5_post(
             "/api/points/querySummary",
             {"channelId": "APP", "sysId": "T0000001", "transactionUuid": str(uuid.uuid4()), "pointsType": "100000", "token": self.token},
         )
-        value = nested(data, "availablePoints", "points")
-        if value is None:
+        c = nested(data, "cPoints") or {}
+        available = c.get("availablePoints", c.get("points"))
+        if available is None:
             raise RuntimeError("积分接口未返回可用积分")
-        return int(value)
+        total = c.get("points", available)
+        return {
+            "available": int(available),
+            "held": int(c.get("holdPoints") or 0),
+            "total": int(total),
+        }
+
+    def points(self) -> int:
+        return self.points_detail()["available"]
+
+    def expired_balance(self) -> Dict[str, Any]:
+        """即将过期积分与过期时间；expiredDate 形如 2027-01-01 00:00:00 000。"""
+        data = self.h5_post(
+            "/api/points/expired/queryExpiredBalance",
+            {"sysId": "T0000001", "transactionUuid": str(uuid.uuid4()), "channelId": "APP", "token": self.token},
+        )
+        expire_date = str(data.get("expiredDate") or "")
+        expire_date = expire_date[:19] if len(expire_date) >= 19 else expire_date
+        return {
+            "points": int(data.get("expiredPoints") or 0),
+            "date": expire_date or "-",
+        }
 
     def sign_state(self) -> Dict[str, Any]:
         return self.h5_post(
@@ -460,7 +471,13 @@ class HRT:
         return int(data.get("point") or 0)
 
     def run(self) -> Dict[str, Any]:
-        before = self.points()
+        before_detail = self.points_detail()
+        before = before_detail["available"]
+        held = before_detail["held"]
+        try:
+            expired = self.expired_balance()
+        except Exception:
+            expired = {"points": 0, "date": "-"}
         state = self.sign_state()
         already = str(state.get("isTodaySignin") or "").upper() == "S"
         api_added = 0 if already else self.sign()
@@ -481,7 +498,10 @@ class HRT:
         added = after - before
         if not already and api_added > 0 and added == 0:
             added = api_added
-        return {"before": before, "added": added, "after": after, "already": already}
+        return {
+            "before": before, "added": added, "after": after, "already": already,
+            "held": held, "expire_points": expired["points"], "expire_date": expired["date"],
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -490,10 +510,10 @@ class HRT:
 def run_account(account: Account, cache: Dict[str, Any], imported: str, index: int, total: int) -> Dict[str, Any]:
     ck = account.cache_key
     entry = cache.get(ck) or {}
-    legacy = read_legacy_cache().get(account.ref) or {}
-    result = {"success": False, "status": "", "error": "", "before": None, "added": None, "after": None, "source": ""}
+    result = {"success": False, "status": "", "error": "", "before": None, "added": None, "after": None,
+              "held": None, "expire_points": None, "expire_date": "-", "source": ""}
 
-    account_frame(index, total, f"账号 {account.ref}", f"{account.server}@{account.ref}")
+    account_frame(index, total, f"标识 {account.ref}", f"{account.server}@{account.ref}")
 
     for attempt in range(2):
         client = HRT(account)
@@ -513,7 +533,6 @@ def run_account(account: Account, cache: Dict[str, Any], imported: str, index: i
             if not used_cache:
                 candidates = [
                     ("缓存", entry.get("token")),
-                    ("旧版缓存", legacy.get("token")),
                     ("HRT_TOKEN", imported),
                 ]
                 token, source = client.login(candidates)
@@ -527,8 +546,10 @@ def run_account(account: Account, cache: Dict[str, Any], imported: str, index: i
                 "success": True,
                 "status": "今日已签到" if data["already"] else "签到成功",
                 "before": data["before"], "added": data["added"], "after": data["after"],
+                "held": data["held"], "expire_points": data["expire_points"], "expire_date": data["expire_date"],
             })
             print(f"   📊 [积分] 签到前 {data['before']} → 签到后 {data['after']}（本次 {data['added']:+d}）")
+            print(f"   🧊 [冻结] {data['held']}　⏳ [即将过期] {data['expire_points']}（{data['expire_date']}）")
             return result
         except Exception as exc:
             result["error"] = safe_message(exc)
@@ -580,14 +601,8 @@ def notify(text: str) -> None:
 
 
 def summary_box(results: List[Dict[str, Any]], accounts: List[Account]) -> None:
-    ok = sum(1 for r in results if r["success"])
-    fail = len(results) - ok
-    box_top("🏁 华润通 任务完成")
-    box_line("✅ 成功", ok)
-    box_line("❌ 失败", fail)
-    box_line("🕒 结束时间", time.strftime("%Y-%m-%d %H:%M:%S"))
-    box_bottom()
-
+    """逐账号明细在前，汇总框收尾。"""
+    print()
     for i, r in enumerate(results, 1):
         icon = "✅" if r["success"] else "❌"
         title = f"{accounts[i - 1].label}（{accounts[i - 1].ref}）"
@@ -595,8 +610,21 @@ def summary_box(results: List[Dict[str, Any]], accounts: List[Account]) -> None:
             print(f"{icon} {title}：{r['status']}")
             print(f"   📊 签到前 {r['before']}｜本次 {r['added']:+d}｜签到后 {r['after']}　"
                   f"（登录态来源：{r['source']}）")
+            print(f"   🧊 冻结 {r['held']}　⏳ 即将过期 {r['expire_points']}（{r['expire_date']}）")
         else:
             print(f"{icon} {title}：{r['error']}")
+
+    ok = sum(1 for r in results if r["success"])
+    fail = len(results) - ok
+    held_total = sum(r["held"] for r in results if r["success"])
+    expire_total = sum(r["expire_points"] for r in results if r["success"])
+    box_top("🏁 华润通 任务完成")
+    box_line("✅ 成功", ok)
+    box_line("❌ 失败", fail)
+    box_line("🧊 冻结积分合计", held_total)
+    box_line("⏳ 即将过期积分合计", expire_total)
+    box_line("🕒 结束时间", time.strftime("%Y-%m-%d %H:%M:%S"))
+    box_bottom()
 
 
 def main() -> int:
@@ -628,7 +656,10 @@ def main() -> int:
                 f"{account.label}：{r['status']}\n"
                 f"签到前积分：{r['before']}\n"
                 f"本次增加积分：{r['added']}\n"
-                f"签到后积分：{r['after']}"
+                f"签到后积分：{r['after']}\n"
+                f"冻结积分：{r['held']}\n"
+                f"即将过期积分：{r['expire_points']}\n"
+                f"过期时间：{r['expire_date']}"
             )
         else:
             messages.append(f"{account.label}：失败\n原因：{r['error']}")
@@ -640,4 +671,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-#（注：内容由AI生成）
